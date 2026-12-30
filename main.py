@@ -4,7 +4,7 @@ from groq import Groq
 from ddgs import DDGS
 
 import os
-client = Groq(api_key=os.environ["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"])   
+client = Groq(api_key=os.environ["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"])   
 
 def search(query, max_results=3):
     try:
