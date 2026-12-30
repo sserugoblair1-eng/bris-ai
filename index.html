@@ -13,7 +13,7 @@
     }
 
     body {
-      font-family: system-ui, -apple-system, sans-serif;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
       background: #09090b;
       color: #fafafa;
       height: 100vh;
@@ -21,35 +21,169 @@
       flex-direction: column;
     }
 
-    header {
-      padding: 16px;
+    /* Header */
+    .header {
+      height: 56px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
       border-bottom: 1px solid #27272a;
+      background: #09090b;
     }
 
-    main {
+    .logo {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 600;
+      font-size: 15px;
+    }
+
+    .logo-icon {
+      width: 28px;
+      height: 28px;
+      background: #8b5cf6;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      font-weight: 700;
+      color: white;
+    }
+
+    .header-actions {
+      display: flex;
+      gap: 8px;
+    }
+
+    .btn {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid #27272a;
+      background: transparent;
+      color: #a1a1aa;
+      font-size: 13px;
+      cursor: pointer;
+    }
+
+    /* Chat Area */
+    .chat-container {
       flex: 1;
-      padding: 20px;
+      overflow-y: auto;
+      padding: 20px 16px;
     }
 
-    footer {
-      padding: 16px;
+    .chat-inner {
+      max-width: 720px;
+      margin: 0 auto;
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 80px 20px;
+      color: #71717a;
+    }
+
+    .empty-state h2 {
+      font-size: 18px;
+      color: #fafafa;
+      margin-bottom: 8px;
+      font-weight: 500;
+    }
+
+    /* Input Area */
+    .input-area {
+      padding: 12px 16px 20px;
       border-top: 1px solid #27272a;
+    }
+
+    .input-wrapper {
+      max-width: 720px;
+      margin: 0 auto;
+      background: #18181b;
+      border: 1px solid #27272a;
+      border-radius: 16px;
+      padding: 10px 12px;
+      display: flex;
+      align-items: flex-end;
+      gap: 8px;
+    }
+
+    .input-wrapper textarea {
+      flex: 1;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: #fafafa;
+      font-size: 15px;
+      font-family: inherit;
+      resize: none;
+      max-height: 140px;
+      min-height: 24px;
+      line-height: 1.5;
+      padding: 6px 0;
+    }
+
+    .input-wrapper textarea::placeholder {
+      color: #52525b;
+    }
+
+    .send-btn {
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      border: none;
+      background: #8b5cf6;
+      color: white;
+      font-size: 16px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
     }
   </style>
 </head>
 <body>
 
-  <header>
-    <h1>Bris AI</h1>
+  <!-- Header -->
+  <header class="header">
+    <div class="logo">
+      <div class="logo-icon">B</div>
+      <span>Bris AI</span>
+    </div>
+    <div class="header-actions">
+      <button class="btn">New</button>
+      <button class="btn">Memory</button>
+      <button class="btn">Free</button>
+    </div>
   </header>
 
-  <main>
-    <p>Chat area coming soon...</p>
-  </main>
+  <!-- Chat Area -->
+  <div class="chat-container">
+    <div class="chat-inner">
+      <div class="empty-state">
+        <h2>What can I help with?</h2>
+        <p>Ask anything — business, code, documents, research…</p>
+      </div>
+    </div>
+  </div>
 
-  <footer>
-    <p>Input area coming soon...</p>
-  </footer>
+  <!-- Input Area -->
+  <div class="input-area">
+    <div class="input-wrapper">
+      <textarea 
+        id="question" 
+        rows="1" 
+        placeholder="Message Bris AI..."
+        oninput="this.style.height = 'auto'; this.style.height = Math.min(this.scrollHeight, 140) + 'px'"
+      ></textarea>
+      <button class="send-btn">↑</button>
+    </div>
+  </div>
 
 </body>
 </html>
