@@ -1,4 +1,7 @@
 fastapi
 uvicorn
 groq
-ddgs   
+ddgs
+upstash-redis
+pypdf
+python-docx   
