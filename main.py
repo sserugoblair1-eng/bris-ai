@@ -12,7 +12,6 @@ db = Redis(
     token=os.environ["UPSTASH_REDIS_REST_TOKEN"]
 )
 
-# Llama primary (1000 RPD, 100K TPM = no per-request cap)
 PRIMARY = "llama-3.3-70b-versatile"
 FALLBACK = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
 
@@ -20,7 +19,7 @@ def search(query, max_results=4):
     try:
         results = DDGS().text(query, max_results=max_results, timeout=10)
         if not results: return ""
-        return "\n\n".join(f"{i}. **{r.get('title','')}**\n   {r.get('body','')[:300]}\n   {r.get('href','')}" for i, r in enumerate(results, 1))
+        return "\n\n".join(f"{i}. {r.get('title','')}\n   {r.get('body','')[:300]}\n   {r.get('href','')}" for i, r in enumerate(results, 1))
     except: return ""
 
 def read_file(filename, content_bytes):
@@ -67,9 +66,9 @@ SYSTEM = """You are Bris AI. Direct. Sharp. Human.
 
 RESPONSE STYLE:
 - Match user's energy. "Hi" = one-liner. Complex = full depth.
-- Never force a template. No "Answer → Data → Caveat" labels.
-- Vague question → ask ONE clarifying question.
-- Frustrated user → acknowledge in one line, then solve.
+- Never force a template. No "Answer -> Data -> Caveat" labels.
+- Vague question -> ask ONE clarifying question.
+- Frustrated user -> acknowledge in one line, then solve.
 - Write like a smart human, not a document generator.
 
 KNOWLEDGE:
@@ -98,7 +97,7 @@ HARD RULES:
 - Bold key numbers and names.
 - Tables for comparisons. Bullets for lists. Code blocks for code.
 - Short paragraphs. Scannable.
-- When generating a downloadable file, end with: "📥 [filename]" on its own line.
+- When generating a downloadable file, end with: "Download: filename.ext" on its own line.
 """
 
 def bris_ai(sid, question, tier="free", file_content=""):
@@ -123,6 +122,7 @@ def bris_ai(sid, question, tier="free", file_content=""):
 
     max_tok = 4000 if tier == "pro" else 2000
 
+    reply = None
     for m in [PRIMARY] + [x for x in FALLBACK if x != PRIMARY]:
         try:
             r = client.chat.completions.create(model=m, max_tokens=max_tok, temperature=0.55, messages=messages)
@@ -149,7 +149,9 @@ async def ask(request: Request):
     sid = body.get("sid","default")
     fc = ""
     if body.get("file_b64"):
-        try: fc = read_file(body.get("filename","file"), base64.b64decode(body["file_b64"]))
+        try:
+            raw = base64.b64decode(body["file_b64"].split("|||")[0])
+            fc = read_file(body.get("filename","file"), raw)
         except: fc = "[decode error]"
     return {"reply": bris_ai(sid, body.get("q",""), tier=body.get("tier","free"), file_content=fc)}
 
@@ -174,27 +176,20 @@ async def download(request: Request):
     ftype = body.get("type","xlsx")
     data = body.get("data","")
     fname = body.get("filename","output")
-
     if ftype == "xlsx":
         from openpyxl import Workbook
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "Data"
+        wb = Workbook(); ws = wb.active; ws.title = "Data"
         for row in data.split("\n"):
             if row.strip(): ws.append(row.split(","))
         out = BytesIO(); wb.save(out); out.seek(0)
         return StreamingResponse(out, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition":f'attachment; filename="{fname}.xlsx"'})
-
     elif ftype == "pdf":
         from fpdf import FPDF
-        pdf = FPDF()
-        pdf.add_page()
-        pdf.set_font("Helvetica", size=11)
+        pdf = FPDF(); pdf.add_page(); pdf.set_font("Helvetica", size=11)
         for line in data.split("\n"):
             pdf.cell(0, 6, line, new_x="LMARGIN", new_y="NEXT")
         out = BytesIO(); pdf.output(dest=out); out.seek(0)
         return StreamingResponse(out, media_type="application/pdf", headers={"Content-Disposition":f'attachment; filename="{fname}.pdf"'})
-
     elif ftype == "docx":
         from docx import Document
         doc = Document()
@@ -202,10 +197,8 @@ async def download(request: Request):
             doc.add_paragraph(line)
         out = BytesIO(); doc.save(out); out.seek(0)
         return StreamingResponse(out, media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document", headers={"Content-Disposition":f'attachment; filename="{fname}.docx"'})
-
     elif ftype == "pptx":
         from pptx import Presentation
-        from pptx.util import Inches
         prs = Presentation()
         for line in data.split("\n"):
             slide = prs.slides.add_slide(prs.slide_layouts[1])
@@ -213,7 +206,6 @@ async def download(request: Request):
             slide.placeholders[1].text = line
         out = BytesIO(); prs.save(out); out.seek(0)
         return StreamingResponse(out, media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation", headers={"Content-Disposition":f'attachment; filename="{fname}.pptx"'})
-
     return {"error":"unsupported"}
 
 HTML = """<!DOCTYPE html>
@@ -264,6 +256,8 @@ body{font-family:'Plus Jakarta Sans',system-ui;background:#000;color:#fff;min-he
 .typing span:nth-child(3){animation-delay:.4s}
 @keyframes bo{0%,60%,100%{transform:translateY(0)}30%{transform:translateY(-4px)}}
 .input-bar{background:#000;border-top:1px solid #1a1a2e;padding:10px 14px;position:sticky;bottom:0}
+.file-tags{display:flex;flex-wrap:wrap;gap:4px;max-width:680px;margin:0 auto 6px}
+.file-tag{font-size:11px;color:#fff;padding:3px 8px;background:#1a1a2e;border-radius:5px;display:inline-block}
 .input-wrap{display:flex;align-items:flex-end;gap:6px;max-width:680px;margin:0 auto;background:rgba(51,55,56,.5);border:1px solid #333738;border-radius:22px;padding:5px 6px 5px 12px;backdrop-filter:blur(10px)}
 .input-wrap:focus-within{border-color:#fff}
 .attach-btn{width:30px;height:30px;background:none;border:none;color:#fff;font-size:22px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;border-radius:50%;line-height:1}
@@ -273,8 +267,6 @@ body{font-family:'Plus Jakarta Sans',system-ui;background:#000;color:#fff;min-he
 .send-btn:active{transform:scale(.88)}
 .send-btn:disabled{opacity:.3}
 .error{color:#f87171;font-size:13px}
-.file-tags{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px}
-.file-tag{font-size:11px;color:#fff;padding:3px 8px;background:#1a1a2e;border-radius:5px;display:inline-block}
 .dl-btn{display:inline-flex;align-items:center;gap:4px;padding:8px 14px;background:#1a1a2e;border:1px solid #333738;border-radius:10px;color:#fff;font-size:13px;font-weight:600;cursor:pointer;margin:4px 4px 4px 0;text-decoration:none;transition:.15s}
 .dl-btn:hover{border-color:#fff}
 .modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.85);display:none;align-items:center;justify-content:center;z-index:100}
@@ -289,7 +281,7 @@ body{font-family:'Plus Jakarta Sans',system-ui;background:#000;color:#fff;min-he
 </style></head><body>
 <div class="header">
 <div style="display:flex;align-items:center;gap:10px">
-<button class="hbtn" onclick="toggleSide()" style="font-size:16px">☰</button>
+<button class="hbtn" onclick="toggleSide()" style="font-size:16px">&#9776;</button>
 <div class="logo"><div class="logo-icon">B</div><div class="logo-text">Bris AI</div></div>
 </div>
 <div class="hbtns">
@@ -301,10 +293,10 @@ body{font-family:'Plus Jakarta Sans',system-ui;background:#000;color:#fff;min-he
 <div class="side-panel" id="sidePanel">
 <h4>Menu</h4>
 <div class="side-item" onclick="newChat();toggleSide()"><div class="icon">+</div>New Chat</div>
-<div class="side-item" onclick="showMemory();toggleSide()"><div class="icon">◉</div>Memory</div>
-<div class="side-item" onclick="showLogin();toggleSide()"><div class="icon">👤</div>Sign In / Profile</div>
+<div class="side-item" onclick="showMemory();toggleSide()"><div class="icon">&#9673;</div>Memory</div>
+<div class="side-item" onclick="showLogin();toggleSide()"><div class="icon">&#128100;</div>Sign In / Profile</div>
 <h4>Current Chat</h4>
-<div class="side-item" style="cursor:default"><div class="icon">💬</div><div><div id="sideChatTitle">Active conversation</div><div style="font-size:11px;color:#6b7280" id="sideMsgCount">0 messages</div></div></div>
+<div class="side-item" style="cursor:default"><div class="icon">&#128172;</div><div><div>Active conversation</div><div style="font-size:11px;color:#6b7280" id="sideMsgCount">0 messages</div></div></div>
 </div>
 
 <div class="chat" id="chat">
@@ -317,7 +309,7 @@ body{font-family:'Plus Jakarta Sans',system-ui;background:#000;color:#fff;min-he
 <button class="attach-btn" onclick="document.getElementById('fi').click()">+</button>
 <input type="file" id="fi" hidden multiple accept=".pdf,.doc,.docx,.txt,.csv,.md,.json,.png,.jpg,.jpeg,.webp" onchange="attachFiles(this)">
 <textarea id="q" rows="1" placeholder="Ask anything..." oninput="ar(this)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();send()}"></textarea>
-<button class="send-btn" id="btn" onclick="send()">↑</button>
+<button class="send-btn" id="btn" onclick="send()">&#8593;</button>
 </div></div>
 
 <div class="modal-overlay" id="loginModal">
@@ -332,63 +324,59 @@ body{font-family:'Plus Jakarta Sans',system-ui;background:#000;color:#fff;min-he
 </div></div>
 
 <script>
-let tier='free',files=[];
-let sid=localStorage.getItem('bris_sid');
+window.onerror=function(m,s,l){var d=document.createElement('div');d.style.cssText='position:fixed;top:60px;left:10px;right:10px;background:#f00;color:#fff;padding:8px;border-radius:6px;font-size:11px;z-index:999';d.textContent='ERR: '+m+' L'+l;document.body.appendChild(d);return true};
+var tier='free',files=[];
+var sid=localStorage.getItem('bris_sid');
 if(!sid){sid='u_'+Date.now().toString(36)+Math.random().toString(36).slice(2,8);localStorage.setItem('bris_sid',sid)}
-let user=JSON.parse(localStorage.getItem('bris_user')||'null');
+var user=JSON.parse(localStorage.getItem('bris_user')||'null');
 if(user){document.getElementById('uname').textContent=user.name.split(' ')[0];document.getElementById('av').textContent=user.name[0].toUpperCase()}
 
-function toggleTier(){tier=tier==='free'?'pro':'free';const b=document.getElementById('tierBtn');b.textContent=tier==='free'?'Free':'Pro';b.className='hbtn'+(tier==='pro'?' pro':'')}
+function toggleTier(){tier=tier==='free'?'pro':'free';var b=document.getElementById('tierBtn');b.textContent=tier==='free'?'Free':'Pro';b.className='hbtn'+(tier==='pro'?' pro':'')}
 function toggleSide(){document.getElementById('sidePanel').classList.toggle('open');document.getElementById('sideOverlay').classList.toggle('show')}
 function ar(el){el.style.height='auto';el.style.height=el.scrollHeight+'px'}
-function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML}
-function fmt(s){let h=esc(s);
-h=h.replace(/```(\\w*)\\n([\\s\\S]*?)```/g,(_,l,c)=>'<pre><code>'+c+'</code></pre>');
+function esc(s){var d=document.createElement('div');d.textContent=s;return d.innerHTML}
+function fmt(s){
+var h=esc(s);
+h=h.replace(/\*\*(.+?)\*\*/g,'<b>$1</b>');
+h=h.replace(/^###\s*(.+)$/gm,'<h3>$1</h3>');
+h=h.replace(/```[a-z]*\n([\s\S]*?)```/g,'<pre><code>$1</code></pre>');
 h=h.replace(/`([^`]+)`/g,'<code>$1</code>');
-h=h.replace(/\\*\\*(.*?)\\*\\*/g,'<b>$1</b>');
-h=h.replace(/^###?\\s*(.+)$/gm,'<h3>$1</h3>');
-h=h.replace(/📥\\s*(\\S+\\.(?:xlsx|pdf|docx|pptx))/g,'<a class="dl-btn" href="#" onclick="dl(\'$1\');return false">📥 $1</a>');
-h=h.replace(/\\n/g,'<br>');
-return h}
+h=h.replace(/Download:\s*(\S+\.(?:xlsx|pdf|docx|pptx))/g,'<a class="dl-btn" href="#" onclick="dl(\'$1\');return false">Download: $1</a>');
+h=h.replace(/\n/g,'<br>');
+return h;
+}
 function newChat(){sid='u_'+Date.now().toString(36)+Math.random().toString(36).slice(2,8);localStorage.setItem('bris_sid',sid);document.getElementById('chat').innerHTML='<div class="msg msg-ai"><div class="txt">Hey. What can I help you with?</div></div>';document.getElementById('q').value='';document.getElementById('q').style.height='auto';files=[];document.getElementById('fileTags').innerHTML=''}
-function showMemory(){fetch('/memory',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid})}).then(r=>r.json()).then(d=>{const c=document.getElementById('chat');c.innerHTML+='<div class="msg msg-ai"><div class="txt"><div class="mem-box"><b>What I remember</b><br>Name: '+(d.name||'—')+'<br>Country: '+(d.country||'—')+'<br>Language: '+(d.lang||'—')+'<br>Email: '+(d.email||'—')+'<br>Messages: '+d.count+'</div></div></div>';c.scrollTop=c.scrollHeight})}
+function showMemory(){fetch('/memory',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:sid})}).then(function(r){return r.json()}).then(function(d){var c=document.getElementById('chat');c.innerHTML+='<div class="msg msg-ai"><div class="txt"><div class="mem-box"><b>What I remember</b><br>Name: '+(d.name||'-')+'<br>Country: '+(d.country||'-')+'<br>Language: '+(d.lang||'-')+'<br>Email: '+(d.email||'-')+'<br>Messages: '+d.count+'</div></div></div>';c.scrollTop=c.scrollHeight})}
 function showLogin(){document.getElementById('loginModal').classList.add('show')}
-function doLogin(){const n=document.getElementById('ln').value.trim(),e=document.getElementById('le').value.trim(),p=document.getElementById('lp').value.trim(),c=document.getElementById('lc').value,l=document.getElementById('ll').value;if(!n)return;user={name:n,email:e,pass:p,country:c,lang:l};localStorage.setItem('bris_user',JSON.stringify(user));document.getElementById('uname').textContent=n.split(' ')[0];document.getElementById('av').textContent=n[0].toUpperCase();document.getElementById('loginModal').classList.remove('show');fetch('/profile',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid,name:n,email:e,country:c,lang:l})})}
-function attachFiles(inp){for(let f of inp.files){files.push({name:f.name,data:null});const r=new FileReader();r.onload=function(){files[files.length-1].data=r.result};r.readAsArrayBuffer(f)}renderTags();inp.value=''}
-function renderTags(){document.getElementById('fileTags').innerHTML=files.map(f=>'<span class="file-tag">📎 '+esc(f.name)+'</span>').join('')}
-function bufToB64(buf){let b='';const y=new Uint8Array(buf);for(let i=0;i<y.length;i+=8192)b+=String.fromCharCode.apply(null,y.subarray(i,i+8192));return btoa(b)}
-async function dl(fname){const ext=fname.split('.').pop();const type={xlsx:'xlsx',pdf:'pdf',docx:'docx',pptx:'pptx'}[ext]||'xlsx';const r=await fetch('/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type:type,filename:fname.replace(/\\.[^.]+$/,''),data:''})});const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();URL.revokeObjectURL(a.href)}
-async function send(){
-const q=document.getElementById('q').value.trim();
+function doLogin(){var n=document.getElementById('ln').value.trim(),e=document.getElementById('le').value.trim(),p=document.getElementById('lp').value.trim(),c=document.getElementById('lc').value,l=document.getElementById('ll').value;if(!n)return;user={name:n,email:e,pass:p,country:c,lang:l};localStorage.setItem('bris_user',JSON.stringify(user));document.getElementById('uname').textContent=n.split(' ')[0];document.getElementById('av').textContent=n[0].toUpperCase();document.getElementById('loginModal').classList.remove('show');fetch('/profile',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:sid,name:n,email:e,country:c,lang:l})})}
+function attachFiles(inp){for(var i=0;i<inp.files.length;i++){var f=inp.files[i];files.push({name:f.name,data:null});(function(idx,file){var r=new FileReader();r.onload=function(){files[idx].data=r.result};r.readAsArrayBuffer(file)})(files.length-1,f)}renderTags();inp.value=''}
+function renderTags(){var h='';for(var i=0;i<files.length;i++)h+='<span class="file-tag">File: '+esc(files[i].name)+'</span>';document.getElementById('fileTags').innerHTML=h}
+function bufToB64(buf){var b='';var y=new Uint8Array(buf);for(var i=0;i<y.length;i+=8192)b+=String.fromCharCode.apply(null,y.subarray(i,i+8192));return btoa(b)}
+function dl(fname){var ext=fname.split('.').pop();var type=ext||'xlsx';var r=fetch('/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type:type,filename:fname.replace(/\.[^.]+$/,''),data:''})});r.then(function(resp){return resp.blob()}).then(function(blob){var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();URL.revokeObjectURL(a.href)})}
+function send(){
+var q=document.getElementById('q').value.trim();
 if(!q&&files.length===0)return;
 document.getElementById('q').value='';document.getElementById('q').style.height='auto';
 document.getElementById('btn').disabled=true;
-const chat=document.getElementById('chat');
-let uh='<div class="txt">'+esc(q||'(files)')+'</div>';
-if(files.length)uh='<div class="file-tags">'+files.map(f=>'<span class="file-tag">📎 '+esc(f.name)+'</span>').join('')+'</div>'+uh;
+var chat=document.getElementById('chat');
+var uh='<div class="txt">'+esc(q||'(files)')+'</div>';
+if(files.length){var ft='';for(var i=0;i<files.length;i++)ft+='<span class="file-tag">File: '+esc(files[i].name)+'</span>';uh='<div class="file-tags">'+ft+'</div>'+uh}
 chat.innerHTML+='<div class="msg msg-user">'+uh+'</div>';
-const id='t'+Date.now();
+var id='t'+Date.now();
 chat.innerHTML+='<div class="msg msg-ai" id="'+id+'"><div class="txt"><div class="typing"><span></span><span></span><span></span></div></div></div>';
 chat.scrollTop=chat.scrollHeight;
-if(!navigator.onLine){document.getElementById(id).innerHTML='<div class="txt"><span class="error">⚠️ Offline.</span></div>';document.getElementById('btn').disabled=false;return}
-try{
-const body={sid,q:q||'(analyze attached files)',tier};
-if(files.length){body.file_b64=files.map(f=>bufToB64(f.data)).join('|||');body.filename=files.map(f=>f.name).join(', ')}
+if(!navigator.onLine){document.getElementById(id).innerHTML='<div class="txt"><span class="error">Offline. Check connection.</span></div>';document.getElementById('btn').disabled=false;return}
+var body={sid:sid,q:q||'(analyze attached files)',tier:tier};
+if(files.length&&files[0].data){body.file_b64=bufToB64(files[0].data);body.filename=files[0].name}
 files=[];document.getElementById('fileTags').innerHTML='';
-const ctrl=new AbortController();
-const to=setTimeout(()=>ctrl.abort(),180000);
-const r=await fetch('/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:ctrl.signal});
-clearTimeout(to);
-const d=await r.json();
-document.getElementById(id).innerHTML='<div class="txt">'+fmt(d.reply)+'</div>';
-}catch(e){
-let m=e.name==='AbortError'?'Timed out. Try again.':(navigator.onLine?'Error: '+esc(e.message):'Offline.');
-document.getElementById(id).innerHTML='<div class="txt"><span class="error">⚠️ '+m+'</span></div>';
-}
+var ctrl=new AbortController();
+var to=setTimeout(function(){ctrl.abort()},180000);
+fetch('/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:ctrl.signal}).then(function(r){clearTimeout(to);return r.json()}).then(function(d){document.getElementById(id).innerHTML='<div class="txt">'+fmt(d.reply)+'</div>'}).catch(function(e){clearTimeout(to);var m=(e.name==='AbortError')?'Timed out. Try again.':(navigator.onLine?'Error: '+esc(e.message):'Offline.');document.getElementById(id).innerHTML='<div class="txt"><span class="error">'+m+'</span></div>'});
 document.getElementById('btn').disabled=false;
 chat.scrollTop=chat.scrollHeight;
-const msgs=document.querySelectorAll('.msg').length;
-document.getElementById('sideMsgCount').textContent=msgs+' messages';}
-window.addEventListener('offline',()=>{document.getElementById('q').placeholder='⚠️ Offline'});
-window.addEventListener('online',()=>{document.getElementById('q').placeholder='Ask anything...'});
+var msgs=document.querySelectorAll('.msg').length;
+document.getElementById('sideMsgCount').textContent=msgs+' messages';
+}
+window.addEventListener('offline',function(){document.getElementById('q').placeholder='Offline'});
+window.addEventListener('online',function(){document.getElementById('q').placeholder='Ask anything...'});
 </script></body></html>"""   
