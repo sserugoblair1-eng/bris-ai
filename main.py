@@ -1,3 +1,6 @@
+import sys
+print("Bris AI starting...", flush=True)
+
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from groq import Groq
@@ -138,6 +141,7 @@ def bris_ai(sid, question, tier="free", file_content=""):
     return reply
 
 app = FastAPI()
+print("App ready, binding port...", flush=True)
 
 @app.get("/", response_class=HTMLResponse)
 def index():
@@ -208,7 +212,7 @@ async def download(request: Request):
         return StreamingResponse(out, media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation", headers={"Content-Disposition":f'attachment; filename="{fname}.pptx"'})
     return {"error":"unsupported"}
 
-HTML = """<!DOCTYPE html>
+HTML = r"""<!DOCTYPE html>
 <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Bris AI</title>
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -345,38 +349,4 @@ h=h.replace(/Download:\s*(\S+\.(?:xlsx|pdf|docx|pptx))/g,'<a class="dl-btn" href
 h=h.replace(/\n/g,'<br>');
 return h;
 }
-function newChat(){sid='u_'+Date.now().toString(36)+Math.random().toString(36).slice(2,8);localStorage.setItem('bris_sid',sid);document.getElementById('chat').innerHTML='<div class="msg msg-ai"><div class="txt">Hey. What can I help you with?</div></div>';document.getElementById('q').value='';document.getElementById('q').style.height='auto';files=[];document.getElementById('fileTags').innerHTML=''}
-function showMemory(){fetch('/memory',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:sid})}).then(function(r){return r.json()}).then(function(d){var c=document.getElementById('chat');c.innerHTML+='<div class="msg msg-ai"><div class="txt"><div class="mem-box"><b>What I remember</b><br>Name: '+(d.name||'-')+'<br>Country: '+(d.country||'-')+'<br>Language: '+(d.lang||'-')+'<br>Email: '+(d.email||'-')+'<br>Messages: '+d.count+'</div></div></div>';c.scrollTop=c.scrollHeight})}
-function showLogin(){document.getElementById('loginModal').classList.add('show')}
-function doLogin(){var n=document.getElementById('ln').value.trim(),e=document.getElementById('le').value.trim(),p=document.getElementById('lp').value.trim(),c=document.getElementById('lc').value,l=document.getElementById('ll').value;if(!n)return;user={name:n,email:e,pass:p,country:c,lang:l};localStorage.setItem('bris_user',JSON.stringify(user));document.getElementById('uname').textContent=n.split(' ')[0];document.getElementById('av').textContent=n[0].toUpperCase();document.getElementById('loginModal').classList.remove('show');fetch('/profile',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:sid,name:n,email:e,country:c,lang:l})})}
-function attachFiles(inp){for(var i=0;i<inp.files.length;i++){var f=inp.files[i];files.push({name:f.name,data:null});(function(idx,file){var r=new FileReader();r.onload=function(){files[idx].data=r.result};r.readAsArrayBuffer(file)})(files.length-1,f)}renderTags();inp.value=''}
-function renderTags(){var h='';for(var i=0;i<files.length;i++)h+='<span class="file-tag">File: '+esc(files[i].name)+'</span>';document.getElementById('fileTags').innerHTML=h}
-function bufToB64(buf){var b='';var y=new Uint8Array(buf);for(var i=0;i<y.length;i+=8192)b+=String.fromCharCode.apply(null,y.subarray(i,i+8192));return btoa(b)}
-function dl(fname){var ext=fname.split('.').pop();var type=ext||'xlsx';var r=fetch('/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type:type,filename:fname.replace(/\.[^.]+$/,''),data:''})});r.then(function(resp){return resp.blob()}).then(function(blob){var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();URL.revokeObjectURL(a.href)})}
-function send(){
-var q=document.getElementById('q').value.trim();
-if(!q&&files.length===0)return;
-document.getElementById('q').value='';document.getElementById('q').style.height='auto';
-document.getElementById('btn').disabled=true;
-var chat=document.getElementById('chat');
-var uh='<div class="txt">'+esc(q||'(files)')+'</div>';
-if(files.length){var ft='';for(var i=0;i<files.length;i++)ft+='<span class="file-tag">File: '+esc(files[i].name)+'</span>';uh='<div class="file-tags">'+ft+'</div>'+uh}
-chat.innerHTML+='<div class="msg msg-user">'+uh+'</div>';
-var id='t'+Date.now();
-chat.innerHTML+='<div class="msg msg-ai" id="'+id+'"><div class="txt"><div class="typing"><span></span><span></span><span></span></div></div></div>';
-chat.scrollTop=chat.scrollHeight;
-if(!navigator.onLine){document.getElementById(id).innerHTML='<div class="txt"><span class="error">Offline. Check connection.</span></div>';document.getElementById('btn').disabled=false;return}
-var body={sid:sid,q:q||'(analyze attached files)',tier:tier};
-if(files.length&&files[0].data){body.file_b64=bufToB64(files[0].data);body.filename=files[0].name}
-files=[];document.getElementById('fileTags').innerHTML='';
-var ctrl=new AbortController();
-var to=setTimeout(function(){ctrl.abort()},180000);
-fetch('/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:ctrl.signal}).then(function(r){clearTimeout(to);return r.json()}).then(function(d){document.getElementById(id).innerHTML='<div class="txt">'+fmt(d.reply)+'</div>'}).catch(function(e){clearTimeout(to);var m=(e.name==='AbortError')?'Timed out. Try again.':(navigator.onLine?'Error: '+esc(e.message):'Offline.');document.getElementById(id).innerHTML='<div class="txt"><span class="error">'+m+'</span></div>'});
-document.getElementById('btn').disabled=false;
-chat.scrollTop=chat.scrollHeight;
-var msgs=document.querySelectorAll('.msg').length;
-document.getElementById('sideMsgCount').textContent=msgs+' messages';
-}
-window.addEventListener('offline',function(){document.getElementById('q').placeholder='Offline'});
-window.addEventListener('online',function(){document.getElementById('q').placeholder='Ask anything...'});
-</script></body></html>"""   
+function newChat(){sid='u_'+Date.now().toString(36)+Math.random().toString(36).slice(2,8);localStorage.setItem('bris_sid',sid);document.getElementById('chat').innerHTML='<div class="msg msg-ai"><div class="txt">Hey. What can I help you with?</div></div>';document.getElementById('q').value='';document.getElementById('q').style.height='auto';files=[];document   
