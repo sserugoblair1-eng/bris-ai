@@ -26,19 +26,12 @@ except Exception as e:
     LIVE_MODELS = set()
     print("Groq startup check:", e, flush=True)
 
-
 def search(q, n=4):
     try:
         r = DDGS().text(q, max_results=n, timeout=6)
-        if not r:
-            return ""
-        return "\n".join(
-            f"{i}. {x.get('title', '')} - {x.get('body', '')[:250]}"
-            for i, x in enumerate(r, 1)
-        )
+        return "\n".join(f"{i}. {x.get('title','')} - {x.get('body','')[:240]}" for i, x in enumerate(r or [], 1))
     except Exception:
         return ""
-
 
 def read_file(fn, raw):
     n = fn.lower()
@@ -46,214 +39,115 @@ def read_file(fn, raw):
         if n.endswith(".pdf"):
             from pypdf import PdfReader
             rd = PdfReader(BytesIO(raw))
-            return "\n".join(
-                f"P{i+1}: {p.extract_text() or ''}"
-                for i, p in enumerate(rd.pages[:20])
-            )[:12000]
-        elif n.endswith(".docx"):
+            return "\n".join(f"P{i+1}: {p.extract_text() or ''}" for i, p in enumerate(rd.pages[:20]))[:12000]
+        if n.endswith(".docx"):
             from docx import Document
             d = Document(BytesIO(raw))
-            return "\n".join(
-                p.text for p in d.paragraphs[:120] if p.text.strip()
-            )[:10000]
-        elif n.endswith((".txt", ".csv", ".md", ".json")):
+            return "\n".join(p.text for p in d.paragraphs[:120] if p.text.strip())[:10000]
+        if n.endswith((".txt", ".csv", ".md", ".json")):
             return raw.decode("utf-8", errors="ignore")[:10000]
         return f"[Attached file: {fn}]"
     except Exception:
         return ""
 
-
 def get_s(sid):
     d = db.get(f"session:{sid}")
-    s = json.loads(d) if d else {
-        "messages": [],
-        "country": "",
-        "name": "",
-        "email": "",
-        "lang": "English",
-        "project": "",
-        "tier": "free"
-    }
+    s = json.loads(d) if d else {"messages": [], "country": "", "name": "", "email": "", "lang": "English", "project": "", "tier": "free"}
     s["sid"] = sid
     return s
 
-
 def save_s(sid, s):
-    if len(s["messages"]) > 50:
-        s["messages"] = s["messages"][-50:]
+    s["messages"] = s["messages"][-50:]
     db.set(f"session:{sid}", json.dumps(s))
-
 
 def get_mem(sid, pool="shared"):
     d = db.get(f"mem:{sid}:{pool}")
     return json.loads(d) if d else []
 
-
 def save_mem(sid, pool, entries):
     db.set(f"mem:{sid}:{pool}", json.dumps(entries))
 
-
-BLOCKED = {"government_id", "criminal_record", "passport", "ssn", "national_id"}
-SENSITIVE = {"religion", "politics", "political_view", "sexuality"}
-
-
-def extract_facts(sid, question, reply):
+def extract_facts(sid, q, reply):
     try:
-        model = "openai/gpt-oss-20b" if (not LIVE_MODELS or "openai/gpt-oss-20b" in LIVE_MODELS) else PRIMARY
+        m = "openai/gpt-oss-20b" if (not LIVE_MODELS or "openai/gpt-oss-20b" in LIVE_MODELS) else PRIMARY
         r = client.chat.completions.create(
-            model=model,
-            max_tokens=180,
-            temperature=0,
+            model=m, max_tokens=160, temperature=0,
             messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        f'Current date: {TODAY}. Extract 0-2 salient user facts from this exchange. '
-                        'Return JSON array of {"fact":"...","cat":"...","w":1-5}. '
-                        'Categories: role, preference, project, location, format, other. '
-                        'Never extract IDs, passwords, politics, or religion. If none, return [].'
-                    )
-                },
-                {"role": "user", "content": f"Q: {question[:400]}\nA: {reply[:400]}"}
+                {"role": "system", "content": f'Date: {TODAY}. Extract 0-2 user facts as JSON [{{"fact":"...","cat":"role|preference|project|location|other"}}]. Never store IDs/passwords/politics/religion. Return [] if none.'},
+                {"role": "user", "content": f"Q: {q[:350]}\nA: {reply[:350]}"}
             ]
         )
         txt = r.choices[0].message.content.strip()
         if txt.startswith("["):
             facts = json.loads(txt)
-            safe = []
+            s = get_s(sid)
+            pool = f"proj:{s['project']}" if s.get("project") else "shared"
+            cur = get_mem(sid, pool)
             for f in facts:
-                cat = f.get("cat", "other").lower()
-                if cat in BLOCKED or cat in SENSITIVE:
-                    continue
-                if f.get("fact"):
-                    safe.append({"fact": f["fact"], "cat": cat, "w": f.get("w", 3), "ts": TODAY})
-            if safe:
-                s = get_s(sid)
-                pool = f"proj:{s['project']}" if s.get("project") else "shared"
-                cur = get_mem(sid, pool)
-                for sf in safe:
-                    if not any(sf["fact"].lower() in e["fact"].lower() for e in cur):
-                        cur.append(sf)
-                save_mem(sid, pool, cur[-30:])
+                if f.get("fact") and f.get("cat") not in {"government_id", "passport", "ssn", "politics", "religion"}:
+                    if not any(f["fact"].lower() in e["fact"].lower() for e in cur):
+                        cur.append({"fact": f["fact"], "cat": f.get("cat", "other"), "ts": TODAY})
+            save_mem(sid, pool, cur[-30:])
     except Exception:
         pass
 
-
-def build_system(s, req_lang="", voice_mode=False):
+def build_system(s, req_lang="", voice=False):
     sid = s.get("sid", "default")
-    shared_mem = get_mem(sid, "shared")
-    proj_mem = get_mem(sid, f"proj:{s['project']}") if s.get("project") else []
-    combined = (proj_mem + shared_mem)[:12]
-    mem_txt = "\n".join(f"- {e['fact']} ({e['cat']})" for e in combined)
+    mem = (get_mem(sid, f"proj:{s['project']}") if s.get("project") else []) + get_mem(sid, "shared")
+    mem_txt = "\n".join(f"- {e['fact']}" for e in mem[:10])
     lang = req_lang or s.get("lang") or "English"
-    tier = s.get("tier") or "free"
+    v_rule = "VOICE MODE: Reply conversationally in 2-4 short sentences with NO markdown, asterisks, or tables." if voice else "Use clean Markdown tables for spreadsheets; the UI adds download buttons automatically."
+    return f"""Current date: {TODAY}. You are Bris AI, a crisp, high-precision assistant.
+User: {s.get('name') or 'User'} | Country: {s.get('country') or 'Unknown'} | Language: {lang} | Plan: {(s.get('tier') or 'free').upper()} | Project: {s.get('project') or 'General'}
+Memory:\n{mem_txt or '(none)'}
+RULES:
+1. MANDATORY: Write your ENTIRE reply in {lang}, even if the user writes in English.
+2. Match user energy. Short greeting = one short sentence. Never say "As an AI" or apologize for file limits.
+3. {v_rule}
+4. Localize currency, laws, and examples to {s.get('country') or 'the user context'}."""
 
-    voice_rule = (
-        "VOICE MODE ACTIVE: Keep your reply conversational, natural, and concise (2-4 sentences max) "
-        "without Markdown tables, asterisks, or bullet symbols so it reads smoothly aloud."
-        if voice_mode else
-        "Output clean Markdown tables directly when creating spreadsheets or structured data; the UI automatically attaches Excel (.csv) download buttons."
-    )
-
-    return f"""Current date: {TODAY}
-You are Bris AI, a crisp, high-precision assistant.
-
-USER CONTEXT:
-- Name: {s.get('name') or 'User'}
-- Country: {s.get('country') or 'Unknown'}
-- Target Language: {lang}
-- Plan Tier: {tier.upper()}
-- Active Project: {s.get('project') or 'General'}
-- Saved Memory:
-{mem_txt if mem_txt else '(none yet)'}
-
-CRITICAL LANGUAGE & BEHAVIOR RULES:
-1. MANDATORY LANGUAGE: You MUST write your ENTIRE response in {lang}. Even if the user writes "Hi" or asks in English, respond strictly in {lang} unless they explicitly ask you to translate into another language.
-2. Match the user's energy. Short greeting = one crisp sentence in {lang}. Complex ask = structured, complete answer in {lang}.
-3. Never say "As an AI", "Great question", or apologize for file limits.
-4. {voice_rule}
-5. Adapt currency, taxes, regulations, and local examples to {s.get('country') or 'the user context'}.
-6. If an image or document is attached, analyze its contents directly and thoroughly.
-"""
-
-
-def build_msgs(s, q, fc="", img_b64="", req_lang="", voice_mode=False):
-    ctx = ""
-    if fc:
-        ctx += f"Attached document content:\n{fc[:7000]}\n\n"
-
-    skip_phrases = {
-        "what do you see", "do it", "cool", "ok", "okay",
-        "yes", "no", "i mean you", "continue", "go on", "hi", "hello"
-    }
-    clean_q = q.lower().strip().rstrip("?.!")
-    if not img_b64 and not fc and len(clean_q.split()) > 4 and clean_q not in skip_phrases:
-        sr = search(q)
-        if sr:
-            ctx += f"Web search context:\n{sr}\n\n"
-
-    hist = s["messages"][-14:]
-    msgs = [{"role": "system", "content": build_system(s, req_lang, voice_mode)}]
-    for m in hist[:-1]:
-        msgs.append(m)
-
-    if img_b64:
-        prompt_text = (ctx + q) if ctx else (q or "Analyze this image in detail.")
-        uc = [
-            {"type": "text", "text": prompt_text},
-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}}
-        ]
-    else:
-        uc = (ctx + f"User request: {q}") if ctx else q
-
-    msgs.append({"role": "user", "content": uc})
-    return msgs
-
-
-def stream_reply(sid, q, tier, fc="", img_b64="", req_lang="", voice_mode=False):
+def stream_reply(sid, q, tier, fc="", img_b64="", req_lang="", voice=False):
     s = get_s(sid)
     s["tier"] = tier
     if req_lang:
         s["lang"] = req_lang
-    stored_q = f"[Attachment] {q}".strip() if (img_b64 or fc) else q
-    s["messages"].append({"role": "user", "content": stored_q})
+    s["messages"].append({"role": "user", "content": f"[Attachment] {q}".strip() if (img_b64 or fc) else q})
 
-    msgs = build_msgs(s, q, fc, img_b64, req_lang, voice_mode)
+    ctx = f"Document:\n{fc[:7000]}\n\n" if fc else ""
+    cq = q.lower().strip().rstrip("?.!")
+    if not img_b64 and not fc and len(cq.split()) > 4 and cq not in {"what do you see", "do it", "cool", "ok", "okay", "continue"}:
+        sr = search(q)
+        if sr:
+            ctx += f"Web search:\n{sr}\n\n"
+
+    msgs = [{"role": "system", "content": build_system(s, req_lang, voice)}] + s["messages"][-13:-1]
+    if img_b64:
+        msgs.append({"role": "user", "content": [{"type": "text", "text": ctx + (q or "Analyze this image.")}, {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}}]})
+    else:
+        msgs.append({"role": "user", "content": (ctx + q) if ctx else q})
+
     mt = 8192 if tier == "pro" else (5120 if tier == "standard" else 3072)
-    full = ""
-
     candidates = [VISION_MODEL] if img_b64 else ([PRIMARY] + FALLBACK)
     if LIVE_MODELS:
-        filtered = [m for m in candidates if m in LIVE_MODELS]
-        if not filtered:
-            filtered = list(LIVE_MODELS)[:3]
-        candidates = filtered
+        candidates = [m for m in candidates if m in LIVE_MODELS] or list(LIVE_MODELS)[:3]
 
-    last_err = "No models available."
+    full, err = "", "No models available"
     for model in candidates:
         try:
-            stream = client.chat.completions.create(
-                model=model,
-                max_tokens=mt,
-                temperature=0.5,
-                messages=msgs,
-                stream=True
-            )
+            stream = client.chat.completions.create(model=model, max_tokens=mt, temperature=0.5, messages=msgs, stream=True)
             for chunk in stream:
-                delta = chunk.choices[0].delta.content if chunk.choices else None
-                if delta:
-                    full += delta
-                    yield f"data:{json.dumps({'t': delta})}\n\n"
+                d = chunk.choices[0].delta.content if chunk.choices else None
+                if d:
+                    full += d
+                    yield f"data:{json.dumps({'t': d})}\n\n"
             if full:
                 break
         except Exception as e:
-            last_err = str(e)
-            print(f"Model {model} error: {last_err}", flush=True)
-            full = ""
+            err, full = str(e), ""
             continue
 
     if not full:
-        full = f"Connection error ({last_err}). Check your Groq API key or try again."
+        full = f"Error: {err}"
         yield f"data:{json.dumps({'t': full})}\n\n"
 
     yield "data:[DONE]\n\n"
@@ -261,26 +155,20 @@ def stream_reply(sid, q, tier, fc="", img_b64="", req_lang="", voice_mode=False)
     save_s(sid, s)
     extract_facts(sid, q, full)
 
-
 app = FastAPI()
-
 
 @app.get("/health")
 def health():
     return {"status": "ok", "models": list(LIVE_MODELS)}
 
-
 @app.get("/", response_class=HTMLResponse)
 def index():
     return HTML
 
-
 @app.post("/ask")
 async def ask(request: Request):
     b = await request.json()
-    sid = b.get("sid", "default")
-    fc = ""
-    img = ""
+    fc, img = "", ""
     if b.get("file_b64"):
         try:
             raw = base64.b64decode(b["file_b64"])
@@ -290,20 +178,8 @@ async def ask(request: Request):
             else:
                 fc = read_file(fn, raw)
         except Exception:
-            fc = "[File decode error]"
-    return StreamingResponse(
-        stream_reply(
-            sid,
-            b.get("q", ""),
-            b.get("tier", "free"),
-            fc,
-            img,
-            b.get("lang", ""),
-            bool(b.get("voice_mode", False))
-        ),
-        media_type="text/event-stream"
-    )
-
+            fc = "[Decode error]"
+    return StreamingResponse(stream_reply(b.get("sid", "default"), b.get("q", ""), b.get("tier", "free"), fc, img, b.get("lang", ""), bool(b.get("voice_mode", False))), media_type="text/event-stream")
 
 @app.post("/profile")
 async def profile(request: Request):
@@ -316,589 +192,182 @@ async def profile(request: Request):
     save_s(sid, s)
     return {"ok": True}
 
-
 @app.post("/clear")
 async def clear_chat(request: Request):
     b = await request.json()
-    sid = b.get("sid", "default")
-    s = get_s(sid)
+    s = get_s(b.get("sid", "default"))
     s["messages"] = []
-    save_s(sid, s)
+    save_s(b.get("sid", "default"), s)
     return {"ok": True}
-
 
 @app.post("/memory")
 async def memory(request: Request):
     b = await request.json()
     sid = b.get("sid", "default")
-    s = get_s(sid)
-    proj = s.get("project") or "general"
-    return {
-        "shared": get_mem(sid, "shared"),
-        "project": get_mem(sid, f"proj:{proj}"),
-        "project_name": proj
-    }
-
+    proj = get_s(sid).get("project") or "general"
+    return {"shared": get_mem(sid, "shared"), "project": get_mem(sid, f"proj:{proj}"), "project_name": proj}
 
 @app.post("/mem-edit")
 async def mem_edit(request: Request):
     b = await request.json()
-    sid = b.get("sid", "default")
-    pool = b.get("pool", "shared")
-    entries = get_mem(sid, pool)
-    if b.get("action") == "delete":
-        entries = [e for e in entries if e["fact"] != b.get("fact")]
+    sid, pool = b.get("sid", "default"), b.get("pool", "shared")
+    entries = [e for e in get_mem(sid, pool) if e["fact"] != b.get("fact")]
     save_mem(sid, pool, entries)
     return {"ok": True}
 
-
 HTML = r"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>Bris AI</title>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>Bris AI</title>
 <style>
-:root{--bg:#000;--surface:#0c0c0c;--surface-2:#171717;--border:#262626;--text:#fff;--muted:#8e8e93;--font-main:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
-*{margin:0;padding:0;box-sizing:border-box}
-html,body{height:100dvh;overflow:hidden;font-family:var(--font-main);background:var(--bg);color:var(--text)}
-body{display:flex;flex-direction:column}
-.hdr{height:56px;background:rgba(0,0,0,0.92);border-bottom:1px solid var(--border);padding:0 16px;display:flex;align-items:center;justify-content:space-between;flex-shrink:0;z-index:20}
-.hdr-left{display:flex;align-items:center;gap:10px}
-.menu-btn{background:transparent;border:none;color:var(--text);font-size:20px;cursor:pointer;padding:6px;border-radius:8px}
-.brand{display:flex;align-items:center;gap:9px}
-.brand-icon{width:30px;height:30px;background:#fff;color:#000;border-radius:8px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:15px}
-.brand-name{font-size:16px;font-weight:700;letter-spacing:-0.3px}
-.hdr-right{display:flex;align-items:center;gap:8px}
-.tier-badge{padding:4px 11px;border-radius:99px;font-size:11px;font-weight:600;border:1px solid var(--border);background:var(--surface);color:var(--text);cursor:pointer;text-transform:capitalize}
-.tier-badge.pro{background:#fff;color:#000;border-color:#fff}
-.user-pill{display:flex;align-items:center;gap:7px;padding:4px 11px 4px 5px;border-radius:99px;border:1px solid var(--border);background:var(--surface);cursor:pointer;font-size:12px;font-weight:500}
-.user-av{width:23px;height:23px;border-radius:50%;background:#fff;color:#000;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;overflow:hidden}
-.user-av img{width:100%;height:100%;object-fit:cover}
-.overlay{position:fixed;inset:0;background:rgba(0,0,0,0.78);display:none;z-index:40}
-.overlay.show{display:block}
-.drawer{position:fixed;top:0;left:-300px;width:285px;height:100dvh;background:var(--surface);border-right:1px solid var(--border);transition:left 0.25s ease;z-index:50;display:flex;flex-direction:column;padding:18px 14px}
-.drawer.open{left:0}
-.drawer-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;padding:0 4px}
-.new-chat-btn{width:100%;padding:11px 14px;border-radius:11px;background:#fff;border:none;color:#000;font-weight:700;font-size:13px;cursor:pointer;margin-bottom:16px}
-.nav-label{font-size:11px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.8px;margin:12px 8px 6px}
-.nav-item{display:flex;align-items:center;gap:10px;padding:11px 12px;border-radius:10px;cursor:pointer;font-size:13.5px;color:var(--text)}
-.nav-item:hover{background:var(--surface-2)}
-.drawer-footer{margin-top:auto;padding-top:12px;border-top:1px solid var(--border);font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px}
-.chat-wrap{flex:1;overflow-y:auto;padding:20px 16px}
-.chat-inner{max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:20px}
-.welcome{margin:auto;text-align:center;max-width:540px;padding:28px 10px}
-.welcome h1{font-size:25px;font-weight:700;margin-bottom:8px;letter-spacing:-0.5px}
-.welcome p{font-size:14px;color:var(--muted);margin-bottom:24px;line-height:1.55}
-.chips{display:grid;grid-template-columns:1fr 1fr;gap:10px;text-align:left}
-@media(max-width:520px){.chips{grid-template-columns:1fr}}
-.chip{background:var(--surface);border:1px solid var(--border);padding:14px 15px;border-radius:13px;cursor:pointer}
-.chip:hover{border-color:#fff;background:var(--surface-2)}
-.chip-title{font-size:13px;font-weight:600;margin-bottom:3px}
-.chip-sub{font-size:11.5px;color:var(--muted)}
-.msg{display:flex;flex-direction:column}
-.msg.user{align-items:flex-end}
-.msg.user .bubble{background:var(--surface-2);border:1px solid var(--border);padding:11px 15px;border-radius:18px 18px 4px 18px;max-width:85%;font-size:14px;line-height:1.55;word-break:break-word}
-.msg.user img.att-img{max-width:200px;max-height:200px;border-radius:12px;margin-bottom:8px;display:block;border:1px solid var(--border)}
-.msg.user .att-badge{display:inline-block;background:#262626;font-size:11.5px;padding:4px 9px;border-radius:7px;margin-bottom:6px}
-.msg.ai{align-items:flex-start}
-.msg.ai .bubble{width:100%;font-size:14.5px;line-height:1.68;color:#f4f4f5}
-.msg.ai h1,.msg.ai h2,.msg.ai h3{margin:16px 0 8px;font-weight:700;color:#fff}
-.msg.ai h1{font-size:19px}.msg.ai h2{font-size:16.5px}.msg.ai h3{font-size:15px}
-.msg.ai p{margin-bottom:10px}
-.msg.ai ul,.msg.ai ol{margin:8px 0 12px 20px}
-.msg.ai li{margin-bottom:5px}
-.msg.ai code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--surface-2);padding:2px 6px;border-radius:5px;font-size:12.5px;border:1px solid var(--border)}
-.msg.ai pre{background:var(--surface);border:1px solid var(--border);border-radius:11px;padding:12px;overflow-x:auto;margin:10px 0}
-.msg.ai pre code{background:none;padding:0;border:none;color:#e4e4e7}
-.msg-actions{display:flex;gap:8px;margin-top:8px}
-.act-btn{background:var(--surface);border:1px solid var(--border);color:var(--muted);padding:5px 10px;border-radius:8px;font-size:11.5px;cursor:pointer}
-.act-btn:hover{color:#fff;border-color:#fff}
-.table-box{margin:12px 0;border:1px solid var(--border);border-radius:11px;overflow:hidden;background:var(--surface)}
-.table-scroll{overflow-x:auto}
-.msg.ai table{width:100%;border-collapse:collapse;font-size:13px}
-.msg.ai th{background:var(--surface-2);text-align:left;padding:9px 12px;font-weight:600;border-bottom:1px solid var(--border);white-space:nowrap}
-.msg.ai td{padding:8px 12px;border-bottom:1px solid var(--border);white-space:nowrap;color:#e4e4e7}
-.msg.ai tr:last-child td{border-bottom:none}
-.table-bar{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:#090909;border-top:1px solid var(--border)}
-.dl-btn{background:#fff;color:#000;border:none;padding:6px 12px;border-radius:7px;font-size:12px;font-weight:700;cursor:pointer}
-.composer-wrap{padding:10px 16px 14px;background:var(--bg);border-top:1px solid var(--border);flex-shrink:0}
-.composer{max-width:760px;margin:0 auto;background:var(--surface);border:1px solid var(--border);border-radius:22px;padding:7px 9px;display:flex;flex-direction:column;gap:6px}
-.composer:focus-within{border-color:#52525b}
-.preview-bar{display:none;align-items:center;gap:8px;padding:5px 8px;background:var(--surface-2);border-radius:10px;font-size:12px}
-.preview-bar.show{display:flex}
-.preview-bar img{width:34px;height:34px;object-fit:cover;border-radius:6px}
-.input-row{display:flex;align-items:flex-end;gap:8px}
-.attach-btn{width:36px;height:36px;border-radius:50%;border:1px solid var(--border);background:var(--surface-2);color:#fff;font-size:19px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0}
+:root{--bg:#000;--s1:#0c0c0c;--s2:#171717;--bd:#262626;--tx:#fff;--mu:#8e8e93;--fn:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}
+*{margin:0;padding:0;box-sizing:border-box}html,body{height:100dvh;overflow:hidden;font-family:var(--fn);background:var(--bg);color:var(--tx)}body{display:flex;flex-direction:column}
+.hdr{height:56px;background:#000;border-bottom:1px solid var(--bd);padding:0 16px;display:flex;align-items:center;justify-content:space-between;flex-shrink:0}
+.hl,.hr,.br{display:flex;align-items:center;gap:9px}.mb{background:none;border:none;color:#fff;font-size:20px;cursor:pointer;padding:6px}
+.bi{width:30px;height:30px;background:#fff;color:#000;border-radius:8px;display:flex;align-items:center;justify-content:center;font-weight:800}.bn{font-size:16px;font-weight:700}
+.tb{padding:4px 11px;border-radius:99px;font-size:11px;font-weight:600;border:1px solid var(--bd);background:var(--s1);color:#fff;cursor:pointer;text-transform:capitalize}.tb.pro{background:#fff;color:#000}
+.up{display:flex;align-items:center;gap:7px;padding:4px 11px 4px 5px;border-radius:99px;border:1px solid var(--bd);background:var(--s1);cursor:pointer;font-size:12px}
+.av{width:23px;height:23px;border-radius:50%;background:#fff;color:#000;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;overflow:hidden}.av img{width:100%;height:100%;object-fit:cover}
+.ov{position:fixed;inset:0;background:rgba(0,0,0,.8);display:none;z-index:40}.ov.show{display:block}
+.dr{position:fixed;top:0;left:-290px;width:280px;height:100dvh;background:var(--s1);border-right:1px solid var(--bd);transition:left .25s;z-index:50;display:flex;flex-direction:column;padding:18px 14px}.dr.open{left:0}
+.nc{width:100%;padding:11px;border-radius:11px;background:#fff;border:none;color:#000;font-weight:700;font-size:13px;cursor:pointer;margin:14px 0}
+.ni{padding:11px 12px;border-radius:10px;cursor:pointer;font-size:13.5px}.ni:hover{background:var(--s2)}
+.df{margin-top:auto;padding-top:12px;border-top:1px solid var(--bd);font-size:12px;color:var(--mu)}
+.cw{flex:1;overflow-y:auto;padding:20px 16px}.ci{max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:18px}
+.wl{margin:auto;text-align:center;max-width:520px;padding:24px 8px}.wl h1{font-size:24px;margin-bottom:8px}.wl p{font-size:14px;color:var(--mu);margin-bottom:22px}
+.ch{display:grid;grid-template-columns:1fr 1fr;gap:10px;text-align:left}@media(max-width:520px){.ch{grid-template-columns:1fr}}
+.cp{background:var(--s1);border:1px solid var(--bd);padding:13px;border-radius:12px;cursor:pointer}.cp:hover{border-color:#fff;background:var(--s2)}
+.msg{display:flex;flex-direction:column}.msg.user{align-items:flex-end}.msg.user .bb{background:var(--s2);border:1px solid var(--bd);padding:11px 15px;border-radius:18px 18px 4px 18px;max-width:85%;font-size:14px;line-height:1.55}
+.msg.user img{max-width:190px;border-radius:10px;margin-bottom:6px;display:block}.msg.ai .bb{width:100%;font-size:14.5px;line-height:1.68;color:#f4f4f5}
+.msg.ai h1,.msg.ai h2,.msg.ai h3{margin:14px 0 6px;color:#fff}.msg.ai p{margin-bottom:10px}.msg.ai ul{margin:8px 0 12px 20px}
+.msg.ai code{background:var(--s2);padding:2px 6px;border-radius:5px;font-size:12.5px;border:1px solid var(--bd)}.msg.ai pre{background:var(--s1);border:1px solid var(--bd);border-radius:10px;padding:12px;overflow-x:auto;margin:10px 0}
+.ma{display:flex;gap:8px;margin-top:8px}.ab{background:var(--s1);border:1px solid var(--bd);color:var(--mu);padding:5px 10px;border-radius:8px;font-size:11.5px;cursor:pointer}.ab:hover{color:#fff;border-color:#fff}
+.tbx{margin:12px 0;border:1px solid var(--bd);border-radius:10px;overflow:hidden;background:var(--s1)}.tsc{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}th{background:var(--s2);text-align:left;padding:9px 12px;border-bottom:1px solid var(--bd);white-space:nowrap}td{padding:8px 12px;border-bottom:1px solid var(--bd);white-space:nowrap}
+.tbar{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;border-top:1px solid var(--bd)}.dl{background:#fff;color:#000;border:none;padding:5px 11px;border-radius:7px;font-size:12px;font-weight:700;cursor:pointer}
+.cmpw{padding:10px 16px 14px;border-top:1px solid var(--bd)}.cmp{max-width:760px;margin:0 auto;background:var(--s1);border:1px solid var(--bd);border-radius:22px;padding:7px 9px;display:flex;flex-direction:column;gap:6px}
+.pbar{display:none;align-items:center;gap:8px;padding:5px 8px;background:var(--s2);border-radius:10px;font-size:12px}.pbar.show{display:flex}.pbar img{width:32px;height:32px;border-radius:6px;object-fit:cover}
+.irow{display:flex;align-items:flex-end;gap:8px}.atb{width:36px;height:36px;border-radius:50%;border:1px solid var(--bd);background:var(--s2);color:#fff;font-size:19px;cursor:pointer;flex-shrink:0}
 textarea{flex:1;background:transparent;border:none;color:#fff;font-family:inherit;font-size:14.5px;line-height:1.45;resize:none;max-height:130px;padding:7px 4px;outline:none}
-.action-btn{width:36px;height:36px;border-radius:50%;border:none;background:#fff;color:#000;font-weight:700;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0}
-.action-btn:disabled{opacity:0.4;cursor:not-allowed}
-.voice-overlay{position:fixed;inset:0;background:#000;z-index:90;display:none;flex-direction:column;justify-content:space-between;padding:24px 20px 36px;text-align:center}
-.voice-overlay.show{display:flex}
-.voice-top{display:flex;justify-content:space-between;align-items:center}
-.voice-status{font-size:14px;color:var(--muted);font-weight:500}
-.voice-center{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:28px;margin:auto}
-.voice-orb{width:170px;height:170px;border-radius:50%;border:2px solid rgba(255,255,255,0.85);box-shadow:0 0 40px rgba(255,255,255,0.22),inset 0 0 30px rgba(255,255,255,0.15);display:flex;align-items:center;justify-content:center;transition:transform 0.2s}
-.voice-orb.listening{animation:orbPulse 1.4s infinite ease-in-out}
-.voice-orb.speaking{animation:orbSpeak 0.7s infinite alternate ease-in-out;box-shadow:0 0 60px rgba(255,255,255,0.45)}
-@keyframes orbPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.07)}}
-@keyframes orbSpeak{0%{transform:scale(0.96)}100%{transform:scale(1.12)}}
-.voice-transcript{font-size:18px;font-weight:600;max-width:480px;line-height:1.45;min-height:52px;padding:0 12px}
-.voice-controls{display:flex;justify-content:center;align-items:center;gap:28px}
-.v-ctrl-btn{width:56px;height:56px;border-radius:50%;border:1px solid var(--border);background:var(--surface-2);color:#fff;font-size:20px;cursor:pointer;display:flex;align-items:center;justify-content:center}
-.v-ctrl-btn.primary{width:68px;height:68px;background:#fff;color:#000;border:none;font-size:24px}
-.modal{position:fixed;inset:0;background:rgba(0,0,0,0.82);display:none;align-items:center;justify-content:center;z-index:70;padding:16px}
-.modal.show{display:flex}
-.modal-card{background:var(--surface);border:1px solid var(--border);border-radius:18px;width:100%;max-width:460px;padding:20px;max-height:86dvh;overflow-y:auto}
-.modal-hdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}
-.modal-hdr h3{font-size:16px;font-weight:700}
-.close-x{background:none;border:none;color:var(--muted);font-size:20px;cursor:pointer}
-.field{margin-bottom:12px}
-.field label{display:block;font-size:12px;color:var(--muted);margin-bottom:5px}
-.field input,.field select{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:#000;color:#fff;font-size:13px;outline:none}
-.primary-btn{width:100%;padding:11px;border-radius:10px;border:none;background:#fff;color:#000;font-weight:700;font-size:14px;cursor:pointer;margin-top:6px}
-.plans{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:14px}
-.plan-card{background:#000;border:1px solid var(--border);border-radius:12px;padding:10px 8px;text-align:center;cursor:pointer}
-.plan-card.active{border-color:#fff;background:var(--surface-2)}
-.plan-name{font-size:12.5px;font-weight:700;margin-bottom:3px}
-.plan-price{font-size:11px;color:#d4d4d8;margin-bottom:4px}
-.plan-desc{font-size:10px;color:var(--muted);line-height:1.3}
-.mem-item{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 11px;background:#000;border:1px solid var(--border);border-radius:9px;margin-bottom:8px;font-size:12.5px}
-.del-mem{background:none;border:none;color:#f87171;cursor:pointer;font-size:12px;font-weight:600}
-.pulse-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#fff;margin-right:6px;animation:orbPulse 1s infinite}
-</style>
-</head>
-<body>
-
-<header class="hdr">
-  <div class="hdr-left">
-    <button class="menu-btn" onclick="toggleDrawer()">☰</button>
-    <div class="brand">
-      <div class="brand-icon">B</div>
-      <span class="brand-name">Bris AI</span>
-    </div>
-  </div>
-  <div class="hdr-right">
-    <button id="tierBtn" class="tier-badge" onclick="openSettings()">Free</button>
-    <div class="user-pill" onclick="openProfile()">
-      <div class="user-av" id="userAv">U</div>
-      <span id="userName">Profile</span>
-    </div>
-  </div>
-</header>
-
-<div class="overlay" id="overlay" onclick="toggleDrawer()"></div>
-<aside class="drawer" id="drawer">
-  <div class="drawer-top">
-    <span style="font-weight:700;font-size:15px">Bris Workspace</span>
-    <button class="close-x" onclick="toggleDrawer()">✕</button>
-  </div>
-  <button class="new-chat-btn" id="uiNewChat" onclick="newChat()">+ New Chat</button>
-  <div class="nav-label">Menu</div>
-  <div class="nav-item" id="uiMemNav" onclick="openMemory()">Memory Store</div>
-  <div class="nav-item" id="uiProfNav" onclick="openProfile()">Profile & Photo</div>
-  <div class="nav-item" id="uiSetNav" onclick="openSettings()">Settings & Plans</div>
-  <div class="drawer-footer">
-    <div id="projBadge">Project: General</div>
-    <div id="langBadge">Language: English</div>
-  </div>
-</aside>
-
-<main class="chat-wrap" id="chatWrap">
-  <div class="chat-inner" id="chatInner">
-    <div class="welcome" id="welcomeScreen">
-      <h1 id="uiWelcomeTitle">What are we building today?</h1>
-      <p id="uiWelcomeSub">Upload documents or images, start a voice conversation, or export Excel spreadsheets.</p>
-      <div class="chips">
-        <div class="chip" onclick="usePrompt('Build an Excel-ready CRM table for a fleet business with formulas')">
-          <div class="chip-title">Excel CRM Template</div>
-          <div class="chip-sub">Contacts, pipeline & formulas</div>
-        </div>
-        <div class="chip" onclick="usePrompt('Analyze the Electric Vehicle market opportunity for commercial fleets')">
-          <div class="chip-title">EV Market Analysis</div>
-          <div class="chip-sub">TCO, charging & fleet strategy</div>
-        </div>
-        <div class="chip" onclick="usePrompt('Create a monthly cashflow and expense tracker table with formulas')">
-          <div class="chip-title">Financial Tracker</div>
-          <div class="chip-sub">Exportable spreadsheet</div>
-        </div>
-        <div class="chip" onclick="usePrompt('Draft a crisp B2B partnership proposal email')">
-          <div class="chip-title">B2B Outreach Draft</div>
-          <div class="chip-sub">High-converting executive pitch</div>
-        </div>
-      </div>
-    </div>
-  </div>
-</main>
-
-<div class="composer-wrap">
-  <div class="composer">
-    <div class="preview-bar" id="previewBar">
-      <img id="previewImg" src="" alt="" style="display:none">
-      <span id="previewName" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
-      <button class="close-x" style="font-size:15px" onclick="clearFile()">✕</button>
-    </div>
-    <div class="input-row">
-      <input type="file" id="fileInput" hidden accept="image/*,.pdf,.docx,.txt,.csv,.md">
-      <button class="attach-btn" onclick="document.getElementById('fileInput').click()">+</button>
-      <textarea id="promptInput" rows="1" placeholder="Ask Bris AI..." onkeydown="handleKey(event)" oninput="onInputChange(this)"></textarea>
-      <button class="action-btn" id="smartActionBtn" onclick="handleSmartAction()">
-        <svg id="voiceIcon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
-          <line x1="4" y1="10" x2="4" y2="14"></line>
-          <line x1="8" y1="6" x2="8" y2="18"></line>
-          <line x1="12" y1="3" x2="12" y2="21"></line>
-          <line x1="16" y1="6" x2="16" y2="18"></line>
-          <line x1="20" y1="10" x2="20" y2="14"></line>
-        </svg>
-        <svg id="sendIcon" style="display:none" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
-          <line x1="12" y1="19" x2="12" y2="5"></line>
-          <polyline points="5 12 12 5 19 12"></polyline>
-        </svg>
-      </button>
-    </div>
-  </div>
-</div>
-
-<div class="voice-overlay" id="voiceOverlay">
-  <div class="voice-top">
-    <button class="close-x" onclick="closeVoiceMode()">←</button>
-    <span style="font-weight:700;font-size:15px">Bris Voice</span>
-    <span id="voiceLangTag" style="font-size:12px;color:var(--muted)">English</span>
-  </div>
-  <div class="voice-center">
-    <div class="voice-status" id="voiceStatus">Go ahead, I'm listening...</div>
-    <div class="voice-orb listening" id="voiceOrb">
-      <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round">
-        <line x1="4" y1="10" x2="4" y2="14"></line>
-        <line x1="8" y1="6" x2="8" y2="18"></line>
-        <line x1="12" y1="3" x2="12" y2="21"></line>
-        <line x1="16" y1="6" x2="16" y2="18"></line>
-        <line x1="20" y1="10" x2="20" y2="14"></line>
-      </svg>
-    </div>
-    <div class="voice-transcript" id="voiceTranscript">Tap mic or start speaking</div>
-  </div>
-  <div class="voice-controls">
-    <button class="v-ctrl-btn primary" onclick="restartVoiceListening()">🎙️</button>
-    <button class="v-ctrl-btn" onclick="closeVoiceMode()">✕</button>
-  </div>
-</div>
-
-<div class="modal" id="profileModal">
-  <div class="modal-card">
-    <div class="modal-hdr">
-      <h3>Profile & Workspace</h3>
-      <button class="close-x" onclick="closeModals()">✕</button>
-    </div>
-    <div class="field"><label>Header Profile Photo (Optional)</label><input type="file" id="avatarInput" accept="image/*" onchange="handleAvatarUpload(event)"></div>
-    <div class="field"><label>Full Name</label><input id="pName" placeholder="e.g. Sserugo Blair"></div>
-    <div class="field"><label>Email</label><input id="pEmail" placeholder="name@company.com"></div>
-    <div class="field"><label>Country</label><select id="pCountry"></select></div>
-    <div class="field"><label>Active Project (isolates project memory)</label><input id="pProject" placeholder="e.g. EV Fleet CRM"></div>
-    <button class="primary-btn" onclick="saveProfile()">Save Profile</button>
-  </div>
-</div>
-
-<div class="modal" id="settingsModal">
-  <div class="modal-card">
-    <div class="modal-hdr">
-      <h3>Settings & Subscriptions</h3>
-      <button class="close-x" onclick="closeModals()">✕</button>
-    </div>
-    <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:6px">Subscription Plan</label>
-    <div class="plans">
-      <div class="plan-card" id="plan-free" onclick="selectPlan('free')">
-        <div class="plan-name">Free</div>
-        <div class="plan-price">$0/mo</div>
-        <div class="plan-desc">Core chat, vision & Excel export</div>
-      </div>
-      <div class="plan-card" id="plan-standard" onclick="selectPlan('standard')">
-        <div class="plan-name">Standard</div>
-        <div class="plan-price">$12/mo</div>
-        <div class="plan-desc">Extended replies & project memory</div>
-      </div>
-      <div class="plan-card" id="plan-pro" onclick="selectPlan('pro')">
-        <div class="plan-name">Pro</div>
-        <div class="plan-price">$29/mo</div>
-        <div class="plan-desc">Max context & deep analysis</div>
-      </div>
-    </div>
-    <div class="field">
-      <label>Typography / Letter Style</label>
-      <select id="sFont" onchange="applyFont(this.value)">
-        <option value="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">Clean Sans (Default)</option>
-        <option value="'Georgia', 'Times New Roman', serif">Classic Editorial Serif</option>
-        <option value="ui-monospace, 'SFMono-Regular', Menlo, monospace">Technical Monospace</option>
-        <option value="'Trebuchet MS', 'Gill Sans', sans-serif">Humanist Sans</option>
-      </select>
-    </div>
-    <div class="field">
-      <label>Language (Interface, AI Replies & Voice)</label>
-      <select id="sLang">
-        <option value="English">English</option>
-        <option value="Swahili">Kiswahili (Swahili)</option>
-        <option value="Luganda">Luganda</option>
-        <option value="French">Français (French)</option>
-        <option value="Arabic">العربية (Arabic)</option>
-        <option value="Spanish">Español (Spanish)</option>
-        <option value="German">Deutsch (German)</option>
-        <option value="Portuguese">Português (Portuguese)</option>
-        <option value="Chinese">中文 (Chinese)</option>
-        <option value="Hindi">हिन्दी (Hindi)</option>
-      </select>
-    </div>
-    <button class="primary-btn" onclick="saveSettings()">Save & Apply</button>
-  </div>
-</div>
-
-<div class="modal" id="memoryModal">
-  <div class="modal-card">
-    <div class="modal-hdr">
-      <h3>Memory Store</h3>
-      <button class="close-x" onclick="closeModals()">✕</button>
-    </div>
-    <p style="font-size:12px;color:var(--muted);margin-bottom:12px">Facts Bris AI remembers across your sessions.</p>
-    <div id="memList"></div>
-  </div>
-</div>
-
+.acb{width:36px;height:36px;border-radius:50%;border:none;background:#fff;color:#000;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0}.acb:disabled{opacity:.4}
+.vo{position:fixed;inset:0;background:#000;z-index:90;display:none;flex-direction:column;justify-content:space-between;padding:24px 20px 36px;text-align:center}.vo.show{display:flex}
+.vorb{width:165px;height:165px;border-radius:50%;border:2px solid #fff;box-shadow:0 0 45px rgba(255,255,255,.25);display:flex;align-items:center;justify-content:center;margin:24px auto}.vorb.ls{animation:pu 1.4s infinite}.vorb.sp{animation:sp .6s infinite alternate}
+@keyframes pu{0%,100%{transform:scale(1)}50%{transform:scale(1.07)}}@keyframes sp{0%{transform:scale(.95)}100%{transform:scale(1.12)}}
+.vtr{font-size:18px;font-weight:600;max-width:460px;margin:0 auto;min-height:48px}.vct{display:flex;justify-content:center;gap:26px}
+.vcb{width:56px;height:56px;border-radius:50%;border:1px solid var(--bd);background:var(--s2);color:#fff;font-size:20px;cursor:pointer}.vcb.pr{width:66px;height:66px;background:#fff;color:#000;border:none;font-size:24px}
+.md{position:fixed;inset:0;background:rgba(0,0,0,.84);display:none;align-items:center;justify-content:center;z-index:70;padding:16px}.md.show{display:flex}
+.mc{background:var(--s1);border:1px solid var(--bd);border-radius:18px;width:100%;max-width:450px;padding:20px;max-height:86dvh;overflow-y:auto}
+.mh{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}.cx{background:none;border:none;color:var(--mu);font-size:20px;cursor:pointer}
+.fl{margin-bottom:12px}.fl label{display:block;font-size:12px;color:var(--mu);margin-bottom:5px}.fl input,.fl select{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--bd);background:#000;color:#fff;font-size:13px;outline:none}
+.pb{width:100%;padding:11px;border-radius:10px;border:none;background:#fff;color:#000;font-weight:700;font-size:14px;cursor:pointer;margin-top:6px}
+.pls{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:14px}.plc{background:#000;border:1px solid var(--bd);border-radius:12px;padding:10px 6px;text-align:center;cursor:pointer}.plc.act{border-color:#fff;background:var(--s2)}
+.mi{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 11px;background:#000;border:1px solid var(--bd);border-radius:9px;margin-bottom:8px;font-size:12.5px}
+</style></head><body>
+<header class="hdr"><div class="hl"><button class="mb" onclick="tdr()">☰</button><div class="br"><div class="bi">B</div><span class="bn">Bris AI</span></div></div>
+<div class="hr"><button id="tBtn" class="tb" onclick="oSet()">Free</button><div class="up" onclick="oProf()"><div class="av" id="uAv">U</div><span id="uNm">Profile</span></div></div></header>
+<div class="ov" id="ov" onclick="tdr()"></div>
+<aside class="dr" id="dr"><div style="display:flex;justify-content:space-between;align-items:center"><b>Bris Workspace</b><button class="cx" onclick="tdr()">✕</button></div>
+<button class="nc" id="uNc" onclick="nChat()">+ New Chat</button>
+<div class="ni" id="uMm" onclick="oMem()">Memory Store</div><div class="ni" id="uPr" onclick="oProf()">Profile & Photo</div><div class="ni" id="uSt" onclick="oSet()">Settings & Plans</div>
+<div class="df"><div id="pBd">Project: General</div><div id="lBd">Language: English</div></div></aside>
+<main class="cw" id="cw"><div class="ci" id="ci"><div class="wl" id="ws"><h1 id="uWt">What are we building today?</h1><p id="uWs">Upload documents or images, start a voice conversation, or export spreadsheets.</p>
+<div class="ch"><div class="cp" onclick="uPr('Build an Excel-ready CRM table for a fleet business with formulas')"><b>Excel CRM Template</b><div style="font-size:11.5px;color:var(--mu)">Contacts, pipeline & formulas</div></div>
+<div class="cp" onclick="uPr('Analyze the Electric Vehicle market opportunity for commercial fleets')"><b>EV Market Analysis</b><div style="font-size:11.5px;color:var(--mu)">TCO, charging & fleet strategy</div></div>
+<div class="cp" onclick="uPr('Create a monthly cashflow and expense tracker table with formulas')"><b>Financial Tracker</b><div style="font-size:11.5px;color:var(--mu)">Exportable spreadsheet</div></div>
+<div class="cp" onclick="uPr('Draft a crisp B2B partnership proposal email')"><b>B2B Outreach Draft</b><div style="font-size:11.5px;color:var(--mu)">High-converting pitch</div></div></div></div></div></main>
+<div class="cmpw"><div class="cmp"><div class="pbar" id="pb"><img id="pi" src="" style="display:none"><span id="pn" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span><button class="cx" style="font-size:15px" onclick="cFl()">✕</button></div>
+<div class="irow"><input type="file" id="fi" hidden accept="image/*,.pdf,.docx,.txt,.csv,.md"><button class="atb" onclick="document.getElementById('fi').click()">+</button>
+<textarea id="inp" rows="1" placeholder="Ask Bris AI..." onkeydown="hk(event)" oninput="oic(this)"></textarea>
+<button class="acb" id="sab" onclick="hsa()"><svg id="vic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="6" x2="8" y2="18"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="16" y1="6" x2="16" y2="18"/><line x1="20" y1="10" x2="20" y2="14"/></svg>
+<svg id="sic" style="display:none" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button></div></div></div>
+<div class="vo" id="vo"><div style="display:flex;justify-content:space-between"><button class="cx" onclick="cVm()">←</button><b>Bris Voice</b><span id="vlt" style="font-size:12px;color:var(--mu)">English</span></div>
+<div><div id="vst" style="color:var(--mu);font-size:14px">Go ahead, I'm listening...</div><div class="vorb ls" id="vorb"><svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="6" x2="8" y2="18"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="16" y1="6" x2="16" y2="18"/><line x1="20" y1="10" x2="20" y2="14"/></svg></div><div class="vtr" id="vtr"></div></div>
+<div class="vct"><button class="vcb pr" onclick="rVl()">🎙️</button><button class="vcb" onclick="cVm()">✕</button></div></div>
+<div class="md" id="pMd"><div class="mc"><div class="mh"><h3>Profile & Workspace</h3><button class="cx" onclick="cMd()">✕</button></div>
+<div class="fl"><label>Header Profile Photo (Optional)</label><input type="file" accept="image/*" onchange="hAv(event)"></div>
+<div class="fl"><label>Full Name</label><input id="pNm" placeholder="e.g. Sserugo Blair"></div><div class="fl"><label>Email</label><input id="pEm" placeholder="name@company.com"></div>
+<div class="fl"><label>Country</label><select id="pCo"></select></div><div class="fl"><label>Active Project</label><input id="pPr" placeholder="e.g. EV Fleet CRM"></div>
+<button class="pb" onclick="sProf()">Save Profile</button></div></div>
+<div class="md" id="sMd"><div class="mc"><div class="mh"><h3>Settings & Subscriptions</h3><button class="cx" onclick="cMd()">✕</button></div>
+<div class="pls"><div class="plc" id="pl-free" onclick="sPl('free')"><b>Free</b><div style="font-size:11px;color:#d4d4d8">$0/mo</div><div style="font-size:10px;color:var(--mu)">Core chat & export</div></div>
+<div class="plc" id="pl-standard" onclick="sPl('standard')"><b>Standard</b><div style="font-size:11px;color:#d4d4d8">$12/mo</div><div style="font-size:10px;color:var(--mu)">Extended & memory</div></div>
+<div class="plc" id="pl-pro" onclick="sPl('pro')"><b>Pro</b><div style="font-size:11px;color:#d4d4d8">$29/mo</div><div style="font-size:10px;color:var(--mu)">Max context & depth</div></div></div>
+<div class="fl"><label>Typography / Letter Style</label><select id="sFn" onchange="aFn(this.value)"><option value="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif">Clean Sans</option><option value="Georgia,serif">Editorial Serif</option><option value="ui-monospace,Menlo,monospace">Technical Mono</option></select></div>
+<div class="fl"><label>Language (UI, AI Replies & Voice)</label><select id="sLg"><option>English</option><option>Swahili</option><option>Luganda</option><option>French</option><option>Arabic</option><option>Spanish</option><option>German</option><option>Portuguese</option><option>Chinese</option><option>Hindi</option></select></div>
+<button class="pb" onclick="sSet()">Save & Apply</button></div></div>
+<div class="md" id="mMd"><div class="mc"><div class="mh"><h3>Memory Store</h3><button class="cx" onclick="cMd()">✕</button></div><div id="mLs"></div></div></div>
 <script>
-const COUNTRIES_LIST=["Afghanistan","Albania","Algeria","Andorra","Angola","Argentina","Armenia","Australia","Austria","Azerbaijan","Bahamas","Bahrain","Bangladesh","Barbados","Belarus","Belgium","Belize","Benin","Bhutan","Bolivia","Bosnia and Herzegovina","Botswana","Brazil","Brunei","Bulgaria","Burkina Faso","Burundi","Cambodia","Cameroon","Canada","Cape Verde","Central African Republic","Chad","Chile","China","Colombia","Comoros","Congo","Costa Rica","Croatia","Cuba","Cyprus","Czech Republic","Denmark","Djibouti","Dominican Republic","DR Congo","Ecuador","Egypt","El Salvador","Equatorial Guinea","Eritrea","Estonia","Eswatini","Ethiopia","Fiji","Finland","France","Gabon","Gambia","Georgia","Germany","Ghana","Greece","Guatemala","Guinea","Guyana","Haiti","Honduras","Hungary","Iceland","India","Indonesia","Iran","Iraq","Ireland","Israel","Italy","Ivory Coast","Jamaica","Japan","Jordan","Kazakhstan","Kenya","Kuwait","Kyrgyzstan","Laos","Latvia","Lebanon","Lesotho","Liberia","Libya","Lithuania","Luxembourg","Madagascar","Malawi","Malaysia","Maldives","Mali","Malta","Mauritania","Mauritius","Mexico","Moldova","Monaco","Mongolia","Montenegro","Morocco","Mozambique","Myanmar","Namibia","Nepal","Netherlands","New Zealand","Nicaragua","Niger","Nigeria","North Macedonia","Norway","Oman","Pakistan","Palestine","Panama","Papua New Guinea","Paraguay","Peru","Philippines","Poland","Portugal","Qatar","Romania","Russia","Rwanda","Saudi Arabia","Senegal","Serbia","Seychelles","Sierra Leone","Singapore","Slovakia","Slovenia","Somalia","South Africa","South Korea","South Sudan","Spain","Sri Lanka","Sudan","Suriname","Sweden","Switzerland","Syria","Taiwan","Tajikistan","Tanzania","Thailand","Togo","Trinidad and Tobago","Tunisia","Turkey","Turkmenistan","Uganda","Ukraine","United Arab Emirates","United Kingdom","United States","Uruguay","Uzbekistan","Venezuela","Vietnam","Yemen","Zambia","Zimbabwe"];
-
-const UI_STRINGS={
-  English:{welcome:"What are we building today?",sub:"Upload documents or images, start a voice conversation, or export Excel spreadsheets.",placeholder:"Ask Bris AI...",newChat:"+ New Chat",mem:"Memory Store",prof:"Profile & Photo",set:"Settings & Plans",speechCode:"en-US"},
-  Swahili:{welcome:"Tunajenga nini leo?",sub:"Pakia hati au picha, anza mazungumzo ya sauti, au pakua majedwali ya Excel.",placeholder:"Uliza Bris AI...",newChat:"+ Mazungumzo Mapya",mem:"Kumbukumbu",prof:"Wasifu na Picha",set:"Mipangilio na Vifurushi",speechCode:"sw-KE"},
-  Luganda:{welcome:"Tukola ki leero?",sub:"Teekako ebiwandiiko oba ebifaananyi, yogera mu ddoboozi, oba funa empapula za Excel.",placeholder:"Buuza Bris AI...",newChat:"+ Emboozi Empya",mem:"Ebikuumiddwa",prof:"Ebikukwatako",set:"Entegeka",speechCode:"en-UG"},
-  French:{welcome:"Que construisons-nous aujourd'hui ?",sub:"Importez des documents ou images, parlez à l'IA ou exportez des tableaux Excel.",placeholder:"Demandez à Bris AI...",newChat:"+ Nouvelle discussion",mem:"Mémoire",prof:"Profil et photo",set:"Paramètres et forfaits",speechCode:"fr-FR"},
-  Arabic:{welcome:"ماذا نبني اليوم؟",sub:"ارفع المستندات أو الصور، أو ابدأ محادثة صوتية، أو صدّر جداول Excel.",placeholder:"اسأل Bris AI...",newChat:"+ محادثة جديدة",mem:"الذاكرة",prof:"الملف الشخصي",set:"الإعدادات والخطط",speechCode:"ar-SA"},
-  Spanish:{welcome:"¿Qué vamos a construir hoy?",sub:"Sube documentos o imágenes, inicia una conversación de voz o exporta hojas de Excel.",placeholder:"Pregunta a Bris AI...",newChat:"+ Nuevo chat",mem:"Memoria",prof:"Perfil y foto",set:"Ajustes y planes",speechCode:"es-ES"},
-  German:{welcome:"Was bauen wir heute?",sub:"Lade Dokumente oder Bilder hoch, starte ein Sprachgespräch oder exportiere Excel-Tabellen.",placeholder:"Frage Bris AI...",newChat:"+ Neuer Chat",mem:"Speicher",prof:"Profil & Foto",set:"Einstellungen & Pläne",speechCode:"de-DE"},
-  Portuguese:{welcome:"O que vamos construir hoje?",sub:"Envie documentos ou imagens, inicie uma conversa por voz ou exporte planilhas Excel.",placeholder:"Pergunte ao Bris AI...",newChat:"+ Novo chat",mem:"Memória",prof:"Perfil e foto",set:"Configurações e planos",speechCode:"pt-PT"},
-  Chinese:{welcome:"今天我们要构建什么？",sub:"上传文档或图片，开启语音对话，或导出 Excel 电子表格。",placeholder:"询问 Bris AI...",newChat:"+ 新对话",mem:"记忆库",prof:"个人资料与头像",set:"设置与订阅",speechCode:"zh-CN"},
-  Hindi:{welcome:"आज हम क्या बना रहे हैं?",sub:"दस्तावेज़ या चित्र अपलोड करें, वॉयस बातचीत शुरू करें, या Excel शीट निर्यात करें।",placeholder:"Bris AI से पूछें...",newChat:"+ नई चैट",mem:"मेमोरी स्टोर",prof:"प्रोफ़ाइल और फ़ोटो",set:"सेटिंग्स और प्लान",speechCode:"hi-IN"}
-};
-
-const sid=localStorage.getItem("bris_sid")||("u_"+Math.random().toString(36).slice(2,11));
-localStorage.setItem("bris_sid",sid);
-let tier=localStorage.getItem("bris_tier")||"free";
-let currentLang=localStorage.getItem("bris_lang")||"English";
-let attachedFile=null,isStreaming=false,voiceActive=false,recognition=null;
-
-function populateCountries(){
-  document.getElementById("pCountry").innerHTML=`<option value="">Select Country...</option>`+COUNTRIES_LIST.map(c=>`<option value="${c}">${c}</option>`).join("");
+const CS=["Afghanistan","Albania","Algeria","Andorra","Angola","Argentina","Armenia","Australia","Austria","Azerbaijan","Bahamas","Bahrain","Bangladesh","Barbados","Belarus","Belgium","Belize","Benin","Bhutan","Bolivia","Bosnia and Herzegovina","Botswana","Brazil","Brunei","Bulgaria","Burkina Faso","Burundi","Cambodia","Cameroon","Canada","Cape Verde","Central African Republic","Chad","Chile","China","Colombia","Comoros","Congo","Costa Rica","Croatia","Cuba","Cyprus","Czech Republic","Denmark","Djibouti","Dominican Republic","DR Congo","Ecuador","Egypt","El Salvador","Equatorial Guinea","Eritrea","Estonia","Eswatini","Ethiopia","Fiji","Finland","France","Gabon","Gambia","Georgia","Germany","Ghana","Greece","Guatemala","Guinea","Guyana","Haiti","Honduras","Hungary","Iceland","India","Indonesia","Iran","Iraq","Ireland","Israel","Italy","Ivory Coast","Jamaica","Japan","Jordan","Kazakhstan","Kenya","Kuwait","Kyrgyzstan","Laos","Latvia","Lebanon","Lesotho","Liberia","Libya","Lithuania","Luxembourg","Madagascar","Malawi","Malaysia","Maldives","Mali","Malta","Mauritania","Mauritius","Mexico","Moldova","Monaco","Mongolia","Montenegro","Morocco","Mozambique","Myanmar","Namibia","Nepal","Netherlands","New Zealand","Nicaragua","Niger","Nigeria","North Macedonia","Norway","Oman","Pakistan","Palestine","Panama","Papua New Guinea","Paraguay","Peru","Philippines","Poland","Portugal","Qatar","Romania","Russia","Rwanda","Saudi Arabia","Senegal","Serbia","Seychelles","Sierra Leone","Singapore","Slovakia","Slovenia","Somalia","South Africa","South Korea","South Sudan","Spain","Sri Lanka","Sudan","Suriname","Sweden","Switzerland","Syria","Taiwan","Tajikistan","Tanzania","Thailand","Togo","Trinidad and Tobago","Tunisia","Turkey","Turkmenistan","Uganda","Ukraine","United Arab Emirates","United Kingdom","United States","Uruguay","Uzbekistan","Venezuela","Vietnam","Yemen","Zambia","Zimbabwe"];
+const UI={English:{w:"What are we building today?",s:"Upload documents or images, start a voice conversation, or export spreadsheets.",p:"Ask Bris AI...",n:"+ New Chat",m:"Memory Store",pr:"Profile & Photo",st:"Settings & Plans",c:"en-US"},Swahili:{w:"Tunajenga nini leo?",s:"Pakia hati au picha, anza mazungumzo ya sauti, au pakua majedwali.",p:"Uliza Bris AI...",n:"+ Mazungumzo Mapya",m:"Kumbukumbu",pr:"Wasifu na Picha",st:"Mipangilio na Vifurushi",c:"sw-KE"},Luganda:{w:"Tukola ki leero?",s:"Teekako ebiwandiiko oba ebifaananyi, yogera mu ddoboozi, oba funa empapula.",p:"Buuza Bris AI...",n:"+ Emboozi Empya",m:"Ebikuumiddwa",pr:"Ebikukwatako",st:"Entegeka",c:"en-UG"},French:{w:"Que construisons-nous aujourd'hui ?",s:"Importez des documents ou images, parlez à l'IA ou exportez des tableaux.",p:"Demandez à Bris AI...",n:"+ Nouvelle discussion",m:"Mémoire",pr:"Profil et photo",st:"Paramètres et forfaits",c:"fr-FR"},Arabic:{w:"ماذا نبني اليوم؟",s:"ارفع المستندات أو الصور، أو ابدأ محادثة صوتية.",p:"اسأل Bris AI...",n:"+ محادثة جديدة",m:"الذاكرة",pr:"الملف الشخصي",st:"الإعدادات والخطط",c:"ar-SA"},Spanish:{w:"¿Qué vamos a construir hoy?",s:"Sube documentos o imágenes, inicia voz o exporta hojas.",p:"Pregunta a Bris AI...",n:"+ Nuevo chat",m:"Memoria",pr:"Perfil y foto",st:"Ajustes y planes",c:"es-ES"},German:{w:"Was bauen wir heute?",s:"Lade Dokumente hoch, starte Sprachmodus oder exportiere Tabellen.",p:"Frage Bris AI...",n:"+ Neuer Chat",m:"Speicher",pr:"Profil & Foto",st:"Einstellungen & Pläne",c:"de-DE"},Portuguese:{w:"O que vamos construir hoje?",s:"Envie documentos, converse por voz ou exporte planilhas.",p:"Pergunte ao Bris AI...",n:"+ Novo chat",m:"Memória",pr:"Perfil e foto",st:"Configurações e planos",c:"pt-PT"},Chinese:{w:"今天我们要构建什么？",s:"上传文档或图片，开启语音对话，或导出表格。",p:"询问 Bris AI...",n:"+ 新对话",m:"记忆库",pr:"个人资料与头像",st:"设置与订阅",c:"zh-CN"},Hindi:{w:"आज हम क्या बना रहे हैं?",s:"दस्तावेज़ अपलोड करें, वॉयस शुरू करें, या शीट निर्यात करें।",p:"Bris AI से पूछें...",n:"+ नई चैट",m:"मेमोरी स्टोर",pr:"प्रोफ़ाइल और फ़ोटो",st:"सेटिंग्स और प्लान",c:"hi-IN"}};
+const sid=localStorage.getItem("bris_sid")||("u_"+Math.random().toString(36).slice(2,11));localStorage.setItem("bris_sid",sid);
+let tier=localStorage.getItem("bris_tier")||"free",lang=localStorage.getItem("bris_lang")||"English",att=null,busy=false,vOn=false,rec=null;
+function init(){
+  document.getElementById("pCo").innerHTML=`<option value="">Select Country...</option>`+CS.map(c=>`<option>${c}</option>`).join("");
+  const sf=localStorage.getItem("bris_font");if(sf){aFn(sf);document.getElementById("sFn").value=sf}
+  const sn=localStorage.getItem("bris_name"),sa=localStorage.getItem("bris_avatar"),sp=localStorage.getItem("bris_project");
+  if(sn){document.getElementById("uNm").textContent=sn.split(" ")[0];document.getElementById("uAv").textContent=sn[0].toUpperCase()}
+  if(sa)document.getElementById("uAv").innerHTML=`<img src="${sa}">`;
+  if(sp)document.getElementById("pBd").textContent="Project: "+sp;
+  aLg(lang);uTi();uSb();
 }
-function applyFont(v){document.documentElement.style.setProperty("--font-main",v);localStorage.setItem("bris_font",v)}
-function applyLanguageUI(lang){
-  currentLang=lang;
-  const t=UI_STRINGS[lang]||UI_STRINGS.English;
-  const wt=document.getElementById("uiWelcomeTitle"),ws=document.getElementById("uiWelcomeSub");
-  if(wt)wt.textContent=t.welcome;if(ws)ws.textContent=t.sub;
-  document.getElementById("promptInput").placeholder=t.placeholder;
-  document.getElementById("uiNewChat").textContent=t.newChat;
-  document.getElementById("uiMemNav").textContent=t.mem;
-  document.getElementById("uiProfNav").textContent=t.prof;
-  document.getElementById("uiSetNav").textContent=t.set;
-  document.getElementById("langBadge").textContent="Language: "+lang;
-  document.getElementById("voiceLangTag").textContent=lang;
+function aFn(v){document.documentElement.style.setProperty("--fn",v);localStorage.setItem("bris_font",v)}
+function aLg(l){lang=l;const t=UI[l]||UI.English;if(document.getElementById("uWt"))document.getElementById("uWt").textContent=t.w;if(document.getElementById("uWs"))document.getElementById("uWs").textContent=t.s;document.getElementById("inp").placeholder=t.p;document.getElementById("uNc").textContent=t.n;document.getElementById("uMm").textContent=t.m;document.getElementById("uPr").textContent=t.pr;document.getElementById("uSt").textContent=t.st;document.getElementById("lBd").textContent="Language: "+l;document.getElementById("vlt").textContent=l}
+function uTi(){const b=document.getElementById("tBtn");b.textContent=tier;b.classList.toggle("pro",tier!=="free");document.querySelectorAll(".plc").forEach(e=>e.classList.remove("act"));const a=document.getElementById("pl-"+tier);if(a)a.classList.add("act")}
+function sPl(p){tier=p;localStorage.setItem("bris_tier",p);uTi()}
+function tdr(){document.getElementById("dr").classList.toggle("open");document.getElementById("ov").classList.toggle("show")}
+function cMd(){document.querySelectorAll(".md").forEach(m=>m.classList.remove("show"))}
+function oic(e){e.style.height="auto";e.style.height=Math.min(e.scrollHeight,130)+"px";uSb()}
+function uSb(){const h=document.getElementById("inp").value.trim().length>0||Boolean(att);document.getElementById("vic").style.display=h?"none":"block";document.getElementById("sic").style.display=h?"block":"none"}
+function hsa(){if(document.getElementById("inp").value.trim()||att)send();else oVm()}
+function hk(e){if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();if(document.getElementById("inp").value.trim()||att)send()}}
+function uPr(t){const i=document.getElementById("inp");i.value=t;oic(i);send()}
+function esc(s){return s.replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}
+function md(t){
+  let h=esc(t).replace(/```(\w*)\n([\s\(\S\)]*?)```/g,(_,l,c)=>`<pre><code>${c.trim()}</code></pre>`).replace(/`([^`]+)`/g,'<code>$1</code>');
+  h=h.replace(/((?:\|.*\|\n?)+)/g,b=>{const ls=b.trim().split("\n").map(l=>l.trim()).filter(Boolean);if(ls.length<2||!ls[1].includes("---"))return b;const pr=r=>r.replace(/^\||\|$/g,"").split("|").map(c=>c.trim());return"<table><thead><tr>"+pr(ls[0]).map(x=>`<th>${x}</th>`).join("")+"</tr></thead><tbody>"+ls.slice(2).map(r=>"<tr>"+pr(r).map(c=>`<td>${c}</td>`).join("")+"</tr>").join("")+"</tbody></table>"});
+  return`<p>${h.replace(/^### (.*)$/gm,'<h3>$1</h3>').replace(/^## (.*)$/gm,'<h2>$1</h2>').replace(/^# (.*)$/gm,'<h1>$1</h1>').replace(/\*\*(.*?)\*\*/g,'<b>$1</b>').replace(/^\s*[-*]\s+(.*)$/gm,'<li>$1</li>').replace(/(<li>.*<\/li>\n?)+/g,'<ul>$&</ul>').replace(/\n{2,}/g,'</p><p>').replace(/\n/g,'<br>')}</p>`;
 }
-function initUI(){
-  populateCountries();
-  const sf=localStorage.getItem("bris_font");
-  if(sf){applyFont(sf);document.getElementById("sFont").value=sf}
-  const sn=localStorage.getItem("bris_name"),sa=localStorage.getItem("bris_avatar"),sp=localStorage.getItem("bris_project"),sl=localStorage.getItem("bris_lang")||"English";
-  if(sn){document.getElementById("userName").textContent=sn.split(" ")[0];document.getElementById("userAv").textContent=sn[0].toUpperCase()}
-  if(sa){document.getElementById("userAv").innerHTML=`<img src="${sa}" alt="av">`}
-  if(sp){document.getElementById("projBadge").textContent="Project: "+sp}
-  applyLanguageUI(sl);updateTierUI();updateSmartButton();
+document.getElementById("fi").addEventListener("change",e=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=()=>{const im=f.type.startsWith("image/");att={name:f.name,b64:r.result.split(",")[1],im,url:im?r.result:null};document.getElementById("pn").textContent=f.name;const pi=document.getElementById("pi");if(im){pi.src=r.result;pi.style.display="block"}else pi.style.display="none";document.getElementById("pb").classList.add("show");uSb()};r.readAsDataURL(f)});
+function cFl(){att=null;document.getElementById("fi").value="";document.getElementById("pb").classList.remove("show");uSb()}
+function addU(t,f){const w=document.getElementById("ws");if(w)w.remove();const d=document.createElement("div");d.className="msg user";const mh=f?(f.im?`<img src="${f.url}">`:`<div style="font-size:11px;margin-bottom:4px;opacity:.8">${esc(f.name)}</div>`):"";d.innerHTML=`<div class="bb">${mh}<div>${esc(t)}</div></div>`;document.getElementById("ci").appendChild(d);sb()}
+function addA(){const d=document.createElement("div");d.className="msg ai";d.innerHTML=`<div class="bb"><span style="color:var(--mu)">Thinking...</span></div>`;document.getElementById("ci").appendChild(d);sb();return d}
+function enh(d,raw){
+  d.querySelector(".bb").querySelectorAll("table").forEach((tb,i)=>{if(tb.parentElement.classList.contains("tsc"))return;const bx=document.createElement("div");bx.className="tbx";const sc=document.createElement("div");sc.className="tsc";tb.parentNode.insertBefore(bx,tb);sc.appendChild(tb);bx.appendChild(sc);const br=document.createElement("div");br.className="tbar";br.innerHTML=`<span style="font-size:11px;color:var(--mu)">Excel Table</span>`;const bt=document.createElement("button");bt.className="dl";bt.textContent="Export .csv";bt.onclick=()=>{const rows=Array.from(tb.querySelectorAll("tr")).map(tr=>Array.from(tr.querySelectorAll("th,td")).map(td=>`"${td.innerText.replace(/"/g,'""')}"`).join(",")).join("\n");const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["\uFEFF"+rows],{type:"text/csv"}));a.download=`bris_${i+1}.csv`;a.click()};br.appendChild(bt);bx.appendChild(br)});
+  const ac=document.createElement("div");ac.className="ma";const sp=document.createElement("button");sp.className="ab";sp.textContent="Listen";sp.onclick=()=>{if(speechSynthesis.speaking){speechSynthesis.cancel();sp.textContent="Listen";return}const u=new SpeechSynthesisUtterance(raw.replace(/[#*`|>_-]/g," "));u.lang=(UI[lang]||UI.English).c;sp.textContent="Stop";u.onend=()=>sp.textContent="Listen";speechSynthesis.speak(u)};
+  const cp=document.createElement("button");cp.className="ab";cp.textContent="Copy";cp.onclick=()=>{navigator.clipboard.writeText(raw);cp.textContent="Copied";setTimeout(()=>cp.textContent="Copy",1500)};ac.appendChild(sp);ac.appendChild(cp);d.appendChild(ac);
 }
-function updateTierUI(){
-  const b=document.getElementById("tierBtn");
-  b.textContent=tier.charAt(0).toUpperCase()+tier.slice(1);
-  b.classList.toggle("pro",tier==="pro"||tier==="standard");
-  document.querySelectorAll(".plan-card").forEach(el=>el.classList.remove("active"));
-  const ac=document.getElementById("plan-"+tier);if(ac)ac.classList.add("active");
-}
-function selectPlan(p){tier=p;localStorage.setItem("bris_tier",p);updateTierUI()}
-function toggleDrawer(){document.getElementById("drawer").classList.toggle("open");document.getElementById("overlay").classList.toggle("show")}
-function closeModals(){document.querySelectorAll(".modal").forEach(m=>m.classList.remove("show"))}
-function onInputChange(el){el.style.height="auto";el.style.height=Math.min(el.scrollHeight,130)+"px";updateSmartButton()}
-function updateSmartButton(){
-  const has=document.getElementById("promptInput").value.trim().length>0||Boolean(attachedFile);
-  document.getElementById("voiceIcon").style.display=has?"none":"block";
-  document.getElementById("sendIcon").style.display=has?"block":"none";
-}
-function handleSmartAction(){
-  if(document.getElementById("promptInput").value.trim().length>0||attachedFile)sendMessage();
-  else openVoiceMode();
-}
-function handleKey(e){if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();if(document.getElementById("promptInput").value.trim()||attachedFile)sendMessage()}}
-function usePrompt(t){const i=document.getElementById("promptInput");i.value=t;onInputChange(i);sendMessage()}
-
-function openVoiceMode(){
-  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-  if(!SR){alert("Voice conversation requires Chrome, Edge, or Safari.");return}
-  voiceActive=true;document.getElementById("voiceOverlay").classList.add("show");startVoiceListening();
-}
-function closeVoiceMode(){
-  voiceActive=false;
-  if(recognition){try{recognition.stop()}catch(e){}recognition=null}
-  if("speechSynthesis"in window)window.speechSynthesis.cancel();
-  document.getElementById("voiceOverlay").classList.remove("show");
-}
-function restartVoiceListening(){if("speechSynthesis"in window)window.speechSynthesis.cancel();startVoiceListening()}
-function startVoiceListening(){
-  if(!voiceActive)return;
-  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-  if(recognition){try{recognition.stop()}catch(e){}}
-  const orb=document.getElementById("voiceOrb"),st=document.getElementById("voiceStatus"),tb=document.getElementById("voiceTranscript");
-  orb.className="voice-orb listening";st.textContent="Go ahead, I'm listening...";tb.textContent="";
-  recognition=new SR();
-  recognition.lang=(UI_STRINGS[currentLang]||UI_STRINGS.English).speechCode;
-  recognition.interimResults=true;recognition.continuous=false;
-  let fin="";
-  recognition.onresult=(ev)=>{
-    let inter="";
-    for(let i=ev.resultIndex;i<ev.results.length;i++){
-      if(ev.results[i].isFinal)fin+=ev.results[i][0].transcript;
-      else inter+=ev.results[i][0].transcript;
-    }
-    tb.textContent=fin||inter;
-  };
-  recognition.onend=()=>{
-    if(!voiceActive)return;
-    const sp=(fin||tb.textContent).trim();
-    if(sp)sendVoiceQuery(sp);
-    else{st.textContent="Tap mic to speak";orb.className="voice-orb"}
-  };
-  recognition.onerror=()=>{st.textContent="Tap mic to try again";orb.className="voice-orb"};
-  recognition.start();
-}
-async function sendVoiceQuery(spoken){
-  const orb=document.getElementById("voiceOrb"),st=document.getElementById("voiceStatus"),tb=document.getElementById("voiceTranscript");
-  orb.className="voice-orb";st.textContent="Thinking...";appendUserMsg(spoken,null);
-  const aiDiv=createAIMsg(),aiB=aiDiv.querySelector(".bubble");let raw="";
+function sb(){const w=document.getElementById("cw");w.scrollTop=w.scrollHeight}
+async function send(){
+  if(busy)return;const inp=document.getElementById("inp"),q=inp.value.trim();if(!q&&!att)return;const cf=att;addU(q||"Analyze file",cf);inp.value="";inp.style.height="auto";cFl();busy=true;document.getElementById("sab").disabled=true;const ad=addA(),ab=ad.querySelector(".bb");let raw="";
   try{
-    const res=await fetch("/ask",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid,q:spoken,tier,lang:currentLang,voice_mode:true})});
-    const rd=res.body.getReader(),dec=new TextDecoder();
-    while(true){
-      const{value,done}=await rd.read();if(done)break;
-      for(const line of dec.decode(value,{stream:true}).split("\n")){
-        if(!line.startsWith("data:"))continue;
-        const p=line.slice(5).trim();if(p==="[DONE]")continue;
-        try{const j=JSON.parse(p);if(j.t){raw+=j.t;aiB.innerHTML=renderMarkdown(raw)}}catch(e){}
-      }
-    }
-    enhanceRenderedContent(aiDiv,raw);
-    if(voiceActive&&"speechSynthesis"in window){
-      st.textContent="Speaking...";orb.className="voice-orb speaking";tb.textContent=raw;
-      const u=new SpeechSynthesisUtterance(raw);
-      u.lang=(UI_STRINGS[currentLang]||UI_STRINGS.English).speechCode;
-      u.onend=()=>{if(voiceActive)startVoiceListening()};
-      window.speechSynthesis.speak(u);
-    }
-  }catch(e){st.textContent="Connection error"}
+    const res=await fetch("/ask",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid,q:q||"Analyze attachment",tier,lang,file_b64:cf?cf.b64:"",filename:cf?cf.name:""})});
+    const rd=res.body.getReader(),dc=new TextDecoder();
+    while(true){const{value,done}=await rd.read();if(done)break;for(const l of dc.decode(value,{stream:true}).split("\n")){if(!l.startsWith("data:"))continue;const p=l.slice(5).trim();if(p==="[DONE]")continue;try{const j=JSON.parse(p);if(j.t){raw+=j.t;ab.innerHTML=md(raw);sb()}}catch(e){}}}
+    enh(ad,raw);
+  }catch(e){ab.innerHTML=`<span style="color:#f87171">Connection error. Try again.</span>`}
+  finally{busy=false;document.getElementById("sab").disabled=false;uSb();sb()}
 }
-function speakText(text,btn){
-  if(!("speechSynthesis"in window))return;
-  if(window.speechSynthesis.speaking){window.speechSynthesis.cancel();btn.textContent="Listen";return}
-  const u=new SpeechSynthesisUtterance(text.replace(/[#*`|>_-]/g," "));
-  u.lang=(UI_STRINGS[currentLang]||UI_STRINGS.English).speechCode;
-  btn.textContent="Stop";u.onend=()=>{btn.textContent="Listen"};
-  window.speechSynthesis.speak(u);
+function oVm(){const SR=window.SpeechRecognition||window.webkitSpeechRecognition;if(!SR){alert("Use Chrome or Safari for Voice Mode.");return}vOn=true;document.getElementById("vo").classList.add("show");rVl()}
+function cVm(){vOn=false;if(rec){try{rec.stop()}catch(e){}rec=null}speechSynthesis.cancel();document.getElementById("vo").classList.remove("show")}
+function rVl(){
+  if(!vOn)return;speechSynthesis.cancel();const SR=window.SpeechRecognition||window.webkitSpeechRecognition;if(rec){try{rec.stop()}catch(e){}}
+  const orb=document.getElementById("vorb"),st=document.getElementById("vst"),tr=document.getElementById("vtr");orb.className="vorb ls";st.textContent="Go ahead, I'm listening...";tr.textContent="";
+  rec=new SR();rec.lang=(UI[lang]||UI.English).c;rec.interimResults=true;let fin="";
+  rec.onresult=e=>{let it="";for(let i=e.resultIndex;i<e.results.length;i++){if(e.results[i].isFinal)fin+=e.results[i][0].transcript;else it+=e.results[i][0].transcript}tr.textContent=fin||it};
+  rec.onend=async()=>{if(!vOn)return;const sp=(fin||tr.textContent).trim();if(!sp){st.textContent="Tap mic to speak";orb.className="vorb";return}
+    orb.className="vorb";st.textContent="Thinking...";addU(sp,null);const ad=addA(),ab=ad.querySelector(".bb");let raw="";
+    const res=await fetch("/ask",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid,q:sp,tier,lang,voice_mode:true})});
+    const rd=res.body.getReader(),dc=new TextDecoder();
+    while(true){const{value,done}=await rd.read();if(done)break;for(const l of dc.decode(value,{stream:true}).split("\n")){if(!l.startsWith("data:"))continue;const p=l.slice(5).trim();if(p==="[DONE]")continue;try{const j=JSON.parse(p);if(j.t){raw+=j.t;ab.innerHTML=md(raw)}}catch(e){}}}
+    enh(ad,raw);if(vOn){st.textContent="Speaking...";orb.className="vorb sp";tr.textContent=raw;const u=new SpeechSynthesisUtterance(raw);u.lang=(UI[lang]||UI.English).c;u.onend=()=>{if(vOn)rVl()};speechSynthesis.speak(u)}
+  };rec.start();
 }
-function escapeHtml(s){return s.replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}
-function renderMarkdown(md){
-  let h=escapeHtml(md);
-  h=h.replace(/```(\w*)\n([\s\S]*?)```/g,(_,l,c)=>`<pre><code>${c.trim()}</code></pre>`);
-  h=h.replace(/`([^`]+)`/g,'<code>$1</code>');
-  h=h.replace(/((?:\|.*\|\n?)+)/g,(blk)=>{
-    const ls=blk.trim().split("\n").map(l=>l.trim()).filter(Boolean);
-    if(ls.length<2||!ls[1].includes("---"))return blk;
-    const pr=(r)=>r.replace(/^\||\|$/g,"").split("|").map(c=>c.trim());
-    const hd=pr(ls[0]),rw=ls.slice(2).map(pr);
-    let t="<table><thead><tr>"+hd.map(x=>`<th>${x}</th>`).join("")+"</tr></thead><tbody>";
-    rw.forEach(r=>{t+="<tr>"+r.map(c=>`<td>${c}</td>`).join("")+"</tr>"});
-    return t+"</tbody></table>";
-  });
-  h=h.replace(/^### (.*)$/gm,'<h3>$1</h3>').replace(/^## (.*)$/gm,'<h2>$1</h2>').replace(/^# (.*)$/gm,'<h1>$1</h1>');
-  h=h.replace(/\*\*(.*?)\*\*/g,'<strong>$1</strong>').replace(/\*(.*?)\*/g,'<em>$1</em>');
-  h=h.replace(/^\s*[-*]\s+(.*)$/gm,'<li>$1</li>').replace(/(<li>.*<\/li>\n?)+/g,'<ul>$&</ul>');
-  return`<p>${h.replace(/\n{2,}/g,'</p><p>').replace(/\n/g,'<br>')}</p>`;
-}
-document.getElementById("fileInput").addEventListener("change",function(e){
-  const f=e.target.files[0];if(!f)return;
-  const r=new FileReader();
-  r.onload=function(){
-    const isImg=f.type.startsWith("image/");
-    attachedFile={name:f.name,b64:r.result.split(",")[1],isImg,previewUrl:isImg?r.result:null};
-    document.getElementById("previewName").textContent=f.name;
-    const pi=document.getElementById("previewImg");
-    if(isImg){pi.src=r.result;pi.style.display="block"}else pi.style.display="none";
-    document.getElementById("previewBar").classList.add("show");updateSmartButton();
-  };
-  r.readAsDataURL(f);
-});
-function clearFile(){attachedFile=null;document.getElementById("fileInput").value="";document.getElementById("previewBar").classList.remove("show");updateSmartButton()}
-function appendUserMsg(text,f){
-  const w=document.getElementById("welcomeScreen");if(w)w.remove();
-  const d=document.createElement("div");d.className="msg user";
-  let mh="";
-  if(f)mh=f.isImg&&f.previewUrl?`<img class="att-img" src="${f.previewUrl}">`:`<div class="att-badge">${escapeHtml(f.name)}</div>`;
-  d.innerHTML=`<div class="bubble">${mh}<div>${escapeHtml(text)}</div></div>`;
-  document.getElementById("chatInner").appendChild(d);scrollBottom();
-}
-function createAIMsg(){
-  const d=document.createElement("div");d.className="msg ai";
-  d.innerHTML=`<div class="bubble"><span class="pulse-dot"></span><span style="color:var(--muted)">Thinking...</span></div>`;
-  document.getElementById("chatInner").appendChild(d);scrollBottom();return d;
-}
-function enhanceRenderedContent(div,raw){
-  div.querySelector(".bubble").querySelectorAll("table").forEach((tbl,idx)=>{
-    if(tbl.parentElement.classList.contains("table-scroll"))return;
-    const box=document.createElement("div");box.className="table-box";
-    const sc=document.createElement("div");sc.className="table-scroll";
-    tbl.parentNode.insertBefore(box,tbl);sc.appendChild(tbl);box.appendChild(sc);
-    const bar=document.createElement("div");bar.className="table-bar";
-    bar.innerHTML=`<span style="font-size:11px;color:var(--muted)">Spreadsheet Table</span>`;
-    const btn=document.createElement("button");btn.className="dl-btn";btn.textContent="Export .csv / Excel";
-    btn.onclick=()=>exportTableCSV(tbl,`bris_sheet_${idx+1}.csv`);
-    bar.appendChild(btn);box.appendChild(bar);
-  });
-  const acts=document.createElement("div");acts.className="msg-actions";
-  const sb=document.createElement("button");sb.className="act-btn";sb.textContent="Listen";sb.onclick=()=>speakText(raw,sb);
-  const cb=document.createElement("button");cb.className="act-btn";cb.textContent="Copy";
-  cb.onclick=()=>{navigator.clipboard.writeText(raw);cb.textContent="Copied";setTimeout(()=>cb.textContent="Copy",1500)};
-  acts.appendChild(sb);acts.appendChild(cb);div.appendChild(acts);
-}
-function exportTableCSV(tbl,fn){
-  const rows=Array.from(tbl.querySelectorAll("tr")).map(tr=>Array.from(tr.querySelectorAll("th,td")).map(td=>`"${td.innerText.replace(/"/g,'""')}"`).join(",")).join("\n");
-  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["\uFEFF"+rows],{type:"text/csv;charset=utf-8;"}));a.download=fn;a.click();
-}
-function scrollBottom(){const w=document.getElementById("chatWrap");w.scrollTop=w.scrollHeight}
-async function sendMessage(){
-  if(isStreaming)return;
-  const inp=document.getElementById("promptInput"),q=inp.value.trim();
-  if(!q&&!attachedFile)return;
-  const cf=attachedFile;appendUserMsg(q||"Analyze this file",cf);
-  inp.value="";inp.style.height="auto";clearFile();
-  isStreaming=true;document.getElementById("smartActionBtn").disabled=true;
-  const aiDiv=createAIMsg(),aiB=aiDiv.querySelector(".bubble");let raw="";
-  try{
-    const res=await fetch("/ask",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid,q:q||"Analyze this attachment",tier,lang:currentLang,file_b64:cf?cf.b64:"",filename:cf?cf.name:""})});
-    const rd=res.body.getReader(),dec=new TextDecoder();
-    while(true){
-      const{value,done}=await rd.read();if(done)break;
-      for(const line of dec.decode(value,{stream:true}).split("\n")){
-        if(!line.startsWith("data:"))continue;
-        const p=line.slice(5).trim();if(p==="[DONE]")continue;
-        try{const j=JSON.parse(p);if(j.t){raw+=j.t;aiB.innerHTML=renderMarkdown(raw);scrollBottom()}}catch(e){}
-      }
-    }
-    enhanceRenderedContent(aiDiv,raw);
-  }catch(e){aiB.innerHTML=`<span style="color:#f87171">Network error. Try again.</span>`}
-  finally{isStreaming=false;document.getElementById("smartActionBtn").disabled=false;updateSmartButton();scrollBottom()}
-}
-async function newChat(){await fetch("/clear",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid})});location.reload()}
-function handleAvatarUpload(e){
-  const f=e.target.files[0];if(!f)return;
-  const r=new FileReader();r.onload=()=>{localStorage.setItem("bris_avatar",r.result);document.getElementById
+async function nChat(){await fetch("/clear",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid})});location.reload()}
+function hAv(e){const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=()=>{localStorage.setItem("bris_avatar",r.result);document.getElementById("uAv").innerHTML=`<img src="${r.result}">`};r.readAsDataURL(f)}
+function oProf(){if(document.getElementById("dr").classList.contains("open"))tdr();document.getElementById("pNm").value=localStorage.getItem("bris_name")||"";document.getElementById("pEm").value=localStorage.getItem("bris_email")||"";document.getElementById("pCo").value=localStorage.getItem("bris_country")||"";document.getElementById("pPr").value=localStorage.getItem("bris_project")||"";document.getElementById("pMd").classList.add("show")}
+async function sProf(){const name=document.getElementById("pNm").value.trim(),email=document.getElementById("pEm").value.trim(),country=document.getElementById("pCo").value.trim(),project=document.getElementById("pPr").value.trim();localStorage.setItem("bris_name",name);localStorage.setItem("bris_email",email);localStorage.setItem("bris_country",country);localStorage.setItem("bris_project",project);await fetch("/profile",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid,name,email,country,project,tier,lang})});init();cMd()}
+function oSet(){if(document.getElementById("dr").classList.contains("open"))tdr();document.getElementById("sLg").value=lang;uTi();document.getElementById("sMd").classList.add("show")}
+async function sSet(){const l=document.getElementById("sLg").value;localStorage.setItem("bris_lang",l);aLg(l);await fetch("/profile",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid,lang:l,tier})});uTi();cMd()}
+async function oMem(){if(document.getElementById("dr").classList.contains("open"))tdr();const res=await fetch("/memory",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid})});const d=await res.json(),ls=document.getElementById("mLs");ls.innerHTML="";const all=[...d.shared.map(x=>({...x,pool:"shared"})),...d.project.map(x=>({...x,pool:"proj:"+d.project_name}))];if(!all.length)ls.innerHTML=`<div style="color:var(--mu);font-size:13px">No memories saved yet.</div>`;else all.forEach(it=>{const r=document.createElement("div");r.className="mi";r.innerHTML=`<span>${esc(it.fact)}</span><button style="background:none;border:none;color:#f87171;cursor:pointer" onclick="dMem('${it.pool}','${esc(it.fact)}')">Delete</button>`;ls.appendChild(r)});document.getElementById("mMd").classList.add("show")}
+async function dMem(pool,fact){await fetch("/mem-edit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid,pool,fact})});oMem()}
+init();
+</script></body></html>
+"""
