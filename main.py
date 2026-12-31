@@ -14,10 +14,17 @@ db = Redis(
     token=os.environ["UPSTASH_REDIS_REST_TOKEN"]
 )
 
-PRIMARY = "llama-3.3-70b-versatile"
-VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
-FALLBACK = ["llama-3.1-8b-instant", "gemma2-9b-it"]
+PRIMARY = "openai/gpt-oss-120b"
+VISION_MODEL = "qwen/qwen3.8-27b"
+FALLBACK = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
 TODAY = datetime.date.today().strftime("%B %d, %Y")
+
+try:
+    LIVE_MODELS = {m.id for m in client.models.list().data}
+    print("Active Groq models:", LIVE_MODELS, flush=True)
+except Exception as e:
+    LIVE_MODELS = set()
+    print("Groq startup check:", e, flush=True)
 
 
 def search(q, n=4):
@@ -92,8 +99,9 @@ SENSITIVE = {"religion", "politics", "political_view", "sexuality"}
 
 def extract_facts(sid, question, reply):
     try:
+        model = "openai/gpt-oss-20b" if (not LIVE_MODELS or "openai/gpt-oss-20b" in LIVE_MODELS) else PRIMARY
         r = client.chat.completions.create(
-            model="llama-3.1-8b-instant",
+            model=model,
             max_tokens=180,
             temperature=0,
             messages=[
@@ -136,39 +144,45 @@ def extract_facts(sid, question, reply):
         pass
 
 
-def build_system(s):
+def build_system(s, req_lang="", voice_mode=False):
     sid = s.get("sid", "default")
     shared_mem = get_mem(sid, "shared")
     proj_mem = get_mem(sid, f"proj:{s['project']}") if s.get("project") else []
     combined = (proj_mem + shared_mem)[:12]
     mem_txt = "\n".join(f"- {e['fact']} ({e['cat']})" for e in combined)
-    lang = s.get("lang") or "English"
+    lang = req_lang or s.get("lang") or "English"
     tier = s.get("tier") or "free"
 
+    voice_rule = (
+        "VOICE MODE ACTIVE: Keep your reply conversational, natural, and concise (2-4 sentences max) "
+        "without Markdown tables, asterisks, or bullet symbols so it reads smoothly aloud."
+        if voice_mode else
+        "Output clean Markdown tables directly when creating spreadsheets or structured data; the UI automatically attaches Excel (.xlsx) download buttons."
+    )
+
     return f"""Current date: {TODAY}
-You are Bris AI, a crisp, high-precision assistant built for speed, clarity, and practical execution.
+You are Bris AI, a crisp, high-precision assistant.
 
 USER CONTEXT:
 - Name: {s.get('name') or 'User'}
 - Country: {s.get('country') or 'Unknown'}
-- Preferred Language: {lang}
+- Target Language: {lang}
 - Plan Tier: {tier.upper()}
 - Active Project: {s.get('project') or 'General'}
 - Saved Memory:
 {mem_txt if mem_txt else '(none yet)'}
 
-CORE RULES:
-1. Always reply in {lang} unless the user explicitly asks for another language.
-2. Match the user's energy. Short greeting = one short sentence. Complex ask = structured, complete answer.
-3. Never say "As an AI", "Great question", or apologize for file generation limits.
-4. Never tell the user to copy-paste into Notepad or Word. Output clean Markdown tables directly—the interface automatically attaches one-click Excel (.xlsx) download buttons to every table.
-5. Double-check all Excel column letters and formulas so they match your exact headers.
-6. Adapt currency, taxes, regulations, and local examples to {s.get('country') or 'the user context'}.
-7. If an image or document is attached, analyze its contents directly and thoroughly.
+CRITICAL LANGUAGE & BEHAVIOR RULES:
+1. MANDATORY LANGUAGE: You MUST write your ENTIRE response in {lang}. Even if the user writes "Hi" or asks in English, respond strictly in {lang} unless they explicitly ask you to translate into another language.
+2. Match the user's energy. Short greeting = one crisp sentence in {lang}. Complex ask = structured, complete answer in {lang}.
+3. Never say "As an AI", "Great question", or apologize for file limits.
+4. {voice_rule}
+5. Adapt currency, taxes, regulations, and local examples to {s.get('country') or 'the user context'}.
+6. If an image or document is attached, analyze its contents directly and thoroughly.
 """
 
 
-def build_msgs(s, q, fc="", img_b64=""):
+def build_msgs(s, q, fc="", img_b64="", req_lang="", voice_mode=False):
     ctx = ""
     if fc:
         ctx += f"Attached document content:\n{fc[:7000]}\n\n"
@@ -184,7 +198,7 @@ def build_msgs(s, q, fc="", img_b64=""):
             ctx += f"Web search context:\n{sr}\n\n"
 
     hist = s["messages"][-14:]
-    msgs = [{"role": "system", "content": build_system(s)}]
+    msgs = [{"role": "system", "content": build_system(s, req_lang, voice_mode)}]
     for m in hist[:-1]:
         msgs.append(m)
 
@@ -201,19 +215,27 @@ def build_msgs(s, q, fc="", img_b64=""):
     return msgs
 
 
-def stream_reply(sid, q, tier, fc="", img_b64=""):
+def stream_reply(sid, q, tier, fc="", img_b64="", req_lang="", voice_mode=False):
     s = get_s(sid)
     s["tier"] = tier
+    if req_lang:
+        s["lang"] = req_lang
     stored_q = f"[Attachment] {q}".strip() if (img_b64 or fc) else q
     s["messages"].append({"role": "user", "content": stored_q})
 
-    msgs = build_msgs(s, q, fc, img_b64)
+    msgs = build_msgs(s, q, fc, img_b64, req_lang, voice_mode)
     mt = 8192 if tier == "pro" else (5120 if tier == "standard" else 3072)
     full = ""
 
-    models = [VISION_MODEL] if img_b64 else ([PRIMARY] + FALLBACK)
+    candidates = [VISION_MODEL] if img_b64 else ([PRIMARY] + FALLBACK)
+    if LIVE_MODELS:
+        filtered = [m for m in candidates if m in LIVE_MODELS]
+        if not filtered:
+            filtered = list(LIVE_MODELS)[:3]
+        candidates = filtered
 
-    for model in models:
+    last_err = "No models available."
+    for model in candidates:
         try:
             stream = client.chat.completions.create(
                 model=model,
@@ -230,12 +252,13 @@ def stream_reply(sid, q, tier, fc="", img_b64=""):
             if full:
                 break
         except Exception as e:
-            print(f"Model {model} error: {e}", flush=True)
+            last_err = str(e)
+            print(f"Model {model} error: {last_err}", flush=True)
             full = ""
             continue
 
     if not full:
-        full = "Could not reach the model right now. Please try again."
+        full = f"Connection error ({last_err}). Check your Groq API key or try again."
         yield f"data:{json.dumps({'t': full})}\n\n"
 
     yield "data:[DONE]\n\n"
@@ -249,7 +272,7 @@ app = FastAPI()
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "date": TODAY}
+    return {"status": "ok", "models": list(LIVE_MODELS)}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -274,7 +297,15 @@ async def ask(request: Request):
         except Exception:
             fc = "[File decode error]"
     return StreamingResponse(
-        stream_reply(sid, b.get("q", ""), b.get("tier", "free"), fc, img),
+        stream_reply(
+            sid,
+            b.get("q", ""),
+            b.get("tier", "free"),
+            fc,
+            img,
+            b.get("lang", ""),
+            bool(b.get("voice_mode", False))
+        ),
         media_type="text/event-stream"
     )
 
@@ -332,48 +363,46 @@ HTML = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>Bris AI</title>
-<link href="https://googleapis.com" rel="stylesheet">
-<script src="https://jsdelivr.net"></script>
 <style>
 :root{
-  --bg:#050508;
-  --surface:#0e0f17;
-  --surface-2:#161826;
-  --border:rgba(139,92,246,0.16);
-  --text:#f8fafc;
-  --muted:#94a3b8;
-  --accent:#7c3aed;
-  --accent-2:#6366f1;
-  --font-main:'Plus Jakarta Sans',system-ui,sans-serif;
+  --bg:#000000;
+  --surface:#0c0c0c;
+  --surface-2:#171717;
+  --border:#262626;
+  --text:#ffffff;
+  --muted:#8e8e93;
+  --accent:#ffffff;
+  --accent-text:#000000;
+  --font-main:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;
 }
 *{margin:0;padding:0;box-sizing:border-box}
 html,body{height:100dvh;overflow:hidden;font-family:var(--font-main);background:var(--bg);color:var(--text)}
-body{display:flex;flex-direction:column;background-image:radial-gradient(circle at 50% 0%,rgba(124,58,237,0.12),transparent 55%)}
+body{display:flex;flex-direction:column}
 
 /* Header */
-.hdr{height:58px;background:rgba(5,5,8,0.88);backdrop-filter:blur(14px);border-bottom:1px solid var(--border);padding:0 16px;display:flex;align-items:center;justify-content:space-between;flex-shrink:0;z-index:20}
+.hdr{height:56px;background:rgba(0,0,0,0.92);backdrop-filter:blur(14px);border-bottom:1px solid var(--border);padding:0 16px;display:flex;align-items:center;justify-content:space-between;flex-shrink:0;z-index:20}
 .hdr-left{display:flex;align-items:center;gap:10px}
 .menu-btn{background:transparent;border:none;color:var(--text);font-size:20px;cursor:pointer;padding:6px;border-radius:8px}
 .menu-btn:hover{background:var(--surface-2)}
 .brand{display:flex;align-items:center;gap:9px}
-.brand-icon{width:32px;height:32px;background:linear-gradient(135deg,var(--accent),var(--accent-2));border-radius:9px;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:15px;color:#fff;box-shadow:0 0 18px rgba(124,58,237,0.45)}
-.brand-name{font-size:16px;font-weight:700;letter-spacing:-0.3px}
+.brand-icon{width:30px;height:30px;background:#ffffff;color:#000000;border-radius:8px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:15px}
+.brand-name{font-size:16px;font-weight:700;letter-spacing:-0.3px;color:#ffffff}
 .hdr-right{display:flex;align-items:center;gap:8px}
-.tier-badge{padding:4px 10px;border-radius:99px;font-size:11px;font-weight:600;border:1px solid var(--border);background:var(--surface);color:#c4b5fd;cursor:pointer;text-transform:capitalize}
-.tier-badge.pro{background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#fff;border:none}
-.user-pill{display:flex;align-items:center;gap:7px;padding:4px 11px 4px 5px;border-radius:99px;border:1px solid var(--border);background:var(--surface);cursor:pointer;font-size:12px;font-weight:500}
-.user-av{width:24px;height:24px;border-radius:50%;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#fff;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;overflow:hidden}
+.tier-badge{padding:4px 11px;border-radius:99px;font-size:11px;font-weight:600;border:1px solid var(--border);background:var(--surface);color:var(--text);cursor:pointer;text-transform:capitalize}
+.tier-badge.pro{background:#ffffff;color:#000000;border-color:#ffffff}
+.user-pill{display:flex;align-items:center;gap:7px;padding:4px 11px 4px 5px;border-radius:99px;border:1px solid var(--border);background:var(--surface);cursor:pointer;font-size:12px;font-weight:500;color:#ffffff}
+.user-av{width:23px;height:23px;border-radius:50%;background:#ffffff;color:#000000;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;overflow:hidden}
 .user-av img{width:100%;height:100%;object-fit:cover}
 
 /* Sidebar Drawer */
-.overlay{position:fixed;inset:0;background:rgba(0,0,0,0.72);backdrop-filter:blur(4px);display:none;z-index:40}
+.overlay{position:fixed;inset:0;background:rgba(0,0,0,0.78);backdrop-filter:blur(4px);display:none;z-index:40}
 .overlay.show{display:block}
-.drawer{position:fixed;top:0;left:-300px;width:290px;height:100dvh;background:var(--surface);border-right:1px solid var(--border);transition:left 0.25s ease;z-index:50;display:flex;flex-direction:column;padding:18px 14px}
+.drawer{position:fixed;top:0;left:-300px;width:285px;height:100dvh;background:var(--surface);border-right:1px solid var(--border);transition:left 0.25s ease;z-index:50;display:flex;flex-direction:column;padding:18px 14px}
 .drawer.open{left:0}
 .drawer-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;padding:0 4px}
-.new-chat-btn{width:100%;padding:11px 14px;border-radius:11px;background:linear-gradient(135deg,var(--accent),var(--accent-2));border:none;color:#fff;font-weight:600;font-size:13px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;margin-bottom:16px;box-shadow:0 4px 14px rgba(124,58,237,0.3)}
+.new-chat-btn{width:100%;padding:11px 14px;border-radius:11px;background:#ffffff;border:none;color:#000000;font-weight:700;font-size:13px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;margin-bottom:16px}
 .nav-label{font-size:11px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.8px;margin:12px 8px 6px}
-.nav-item{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;cursor:pointer;font-size:13.5px;color:var(--text);transition:background 0.15s}
+.nav-item{display:flex;align-items:center;gap:10px;padding:11px 12px;border-radius:10px;cursor:pointer;font-size:13.5px;color:var(--text);transition:background 0.15s}
 .nav-item:hover{background:var(--surface-2)}
 .drawer-footer{margin-top:auto;padding-top:12px;border-top:1px solid var(--border);font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px}
 
@@ -382,88 +411,103 @@ body{display:flex;flex-direction:column;background-image:radial-gradient(circle 
 .chat-inner{max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:20px}
 
 /* Welcome Screen */
-.welcome{margin:auto;text-align:center;max-width:540px;padding:24px 10px}
-.welcome h1{font-size:25px;font-weight:700;margin-bottom:8px;letter-spacing:-0.5px;background:linear-gradient(to right,#fff,#c4b5fd);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
+.welcome{margin:auto;text-align:center;max-width:540px;padding:28px 10px}
+.welcome h1{font-size:25px;font-weight:700;margin-bottom:8px;letter-spacing:-0.5px;color:#ffffff}
 .welcome p{font-size:14px;color:var(--muted);margin-bottom:24px;line-height:1.55}
 .chips{display:grid;grid-template-columns:1fr 1fr;gap:10px;text-align:left}
 @media(max-width:520px){.chips{grid-template-columns:1fr}}
-.chip{background:var(--surface);border:1px solid var(--border);padding:13px 15px;border-radius:13px;cursor:pointer;transition:all 0.15s}
-.chip:hover{border-color:var(--accent);background:var(--surface-2);transform:translateY(-1px)}
-.chip-title{font-size:13px;font-weight:600;margin-bottom:3px;color:var(--text)}
+.chip{background:var(--surface);border:1px solid var(--border);padding:14px 15px;border-radius:13px;cursor:pointer;transition:all 0.15s}
+.chip:hover{border-color:#ffffff;background:var(--surface-2)}
+.chip-title{font-size:13px;font-weight:600;margin-bottom:3px;color:#ffffff}
 .chip-sub{font-size:11.5px;color:var(--muted)}
 
 /* Messages */
 .msg{display:flex;flex-direction:column;animation:fadeUp 0.2s ease}
 @keyframes fadeUp{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
 .msg.user{align-items:flex-end}
-.msg.user .bubble{background:linear-gradient(135deg,rgba(124,58,237,0.22),rgba(99,102,241,0.18));border:1px solid rgba(139,92,246,0.35);color:var(--text);padding:11px 15px;border-radius:18px 18px 4px 18px;max-width:85%;font-size:14px;line-height:1.55;word-break:break-word}
+.msg.user .bubble{background:var(--surface-2);border:1px solid var(--border);color:#ffffff;padding:11px 15px;border-radius:18px 18px 4px 18px;max-width:85%;font-size:14px;line-height:1.55;word-break:break-word}
 .msg.user img.att-img{max-width:200px;max-height:200px;border-radius:12px;margin-bottom:8px;display:block;border:1px solid var(--border)}
-.msg.user .att-badge{display:inline-block;background:rgba(124,58,237,0.25);color:#ddd6fe;font-size:11.5px;padding:4px 9px;border-radius:7px;margin-bottom:6px}
+.msg.user .att-badge{display:inline-block;background:#262626;color:#ffffff;font-size:11.5px;padding:4px 9px;border-radius:7px;margin-bottom:6px}
 
 .msg.ai{align-items:flex-start}
-.msg.ai .bubble{width:100%;font-size:14.5px;line-height:1.68;color:var(--text)}
-.msg.ai h1,.msg.ai h2,.msg.ai h3{margin:16px 0 8px;font-weight:700;color:#fff}
+.msg.ai .bubble{width:100%;font-size:14.5px;line-height:1.68;color:#f4f4f5}
+.msg.ai h1,.msg.ai h2,.msg.ai h3{margin:16px 0 8px;font-weight:700;color:#ffffff}
 .msg.ai h1{font-size:19px}.msg.ai h2{font-size:16.5px}.msg.ai h3{font-size:15px}
 .msg.ai p{margin-bottom:10px}
 .msg.ai ul,.msg.ai ol{margin:8px 0 12px 20px}
 .msg.ai li{margin-bottom:5px}
-.msg.ai code{font-family:'JetBrains Mono',monospace;background:var(--surface-2);padding:2px 6px;border-radius:5px;font-size:12.5px;color:#c4b5fd}
-.msg.ai pre{background:var(--surface);border:1px solid var(--border);border-radius:11px;padding:12px;overflow-x:auto;margin:10px 0;position:relative}
-.msg.ai pre code{background:none;padding:0;color:#e2e8f0}
+.msg.ai code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--surface-2);padding:2px 6px;border-radius:5px;font-size:12.5px;color:#ffffff;border:1px solid var(--border)}
+.msg.ai pre{background:var(--surface);border:1px solid var(--border);border-radius:11px;padding:12px;overflow-x:auto;margin:10px 0}
+.msg.ai pre code{background:none;padding:0;border:none;color:#e4e4e7}
 
-/* Msg Actions (Speak / Copy) */
+/* Msg Actions */
 .msg-actions{display:flex;gap:8px;margin-top:8px}
-.act-btn{background:var(--surface);border:1px solid var(--border);color:var(--muted);padding:4px 10px;border-radius:7px;font-size:11.5px;cursor:pointer;display:inline-flex;align-items:center;gap:5px}
-.act-btn:hover{color:#fff;border-color:var(--accent)}
+.act-btn{background:var(--surface);border:1px solid var(--border);color:var(--muted);padding:5px 10px;border-radius:8px;font-size:11.5px;cursor:pointer;display:inline-flex;align-items:center;gap:5px}
+.act-btn:hover{color:#ffffff;border-color:#ffffff}
 
 /* Tables */
 .table-box{margin:12px 0;border:1px solid var(--border);border-radius:11px;overflow:hidden;background:var(--surface)}
 .table-scroll{overflow-x:auto}
 .msg.ai table{width:100%;border-collapse:collapse;font-size:13px}
-.msg.ai th{background:var(--surface-2);text-align:left;padding:9px 12px;font-weight:600;border-bottom:1px solid var(--border);white-space:nowrap;color:#ddd6fe}
-.msg.ai td{padding:8px 12px;border-bottom:1px solid var(--border);white-space:nowrap}
+.msg.ai th{background:var(--surface-2);text-align:left;padding:9px 12px;font-weight:600;border-bottom:1px solid var(--border);white-space:nowrap;color:#ffffff}
+.msg.ai td{padding:8px 12px;border-bottom:1px solid var(--border);white-space:nowrap;color:#e4e4e7}
 .msg.ai tr:last-child td{border-bottom:none}
-.table-bar{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:rgba(124,58,237,0.06);border-top:1px solid var(--border)}
-.dl-btn{background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#fff;border:none;padding:6px 12px;border-radius:7px;font-size:12px;font-weight:600;cursor:pointer}
+.table-bar{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:#090909;border-top:1px solid var(--border)}
+.dl-btn{background:#ffffff;color:#000000;border:none;padding:6px 12px;border-radius:7px;font-size:12px;font-weight:700;cursor:pointer}
 
 /* Composer */
 .composer-wrap{padding:10px 16px 14px;background:var(--bg);border-top:1px solid var(--border);flex-shrink:0}
-.composer{max-width:760px;margin:0 auto;background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:8px 10px;display:flex;flex-direction:column;gap:6px}
-.composer:focus-within{border-color:var(--accent);box-shadow:0 0 0 2px rgba(124,58,237,0.18)}
-.preview-bar{display:none;align-items:center;gap:8px;padding:5px 8px;background:var(--surface-2);border-radius:9px;font-size:12px}
+.composer{max-width:760px;margin:0 auto;background:var(--surface);border:1px solid var(--border);border-radius:22px;padding:7px 9px;display:flex;flex-direction:column;gap:6px}
+.composer:focus-within{border-color:#52525b}
+.preview-bar{display:none;align-items:center;gap:8px;padding:5px 8px;background:var(--surface-2);border-radius:10px;font-size:12px}
 .preview-bar.show{display:flex}
 .preview-bar img{width:34px;height:34px;object-fit:cover;border-radius:6px}
-.input-row{display:flex;align-items:flex-end;gap:7px}
-.icon-btn{width:36px;height:36px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0}
-.icon-btn.recording{background:#dc2626;border-color:#ef4444;color:#fff;animation:pulse 1s infinite}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.6}}
-textarea{flex:1;background:transparent;border:none;color:var(--text);font-family:inherit;font-size:14px;line-height:1.45;resize:none;max-height:130px;padding:7px 4px;outline:none}
-.send-btn{width:36px;height:36px;border-radius:10px;border:none;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#fff;font-weight:700;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0}
-.send-btn:disabled{opacity:0.4;cursor:not-allowed}
+.input-row{display:flex;align-items:flex-end;gap:8px}
+.attach-btn{width:36px;height:36px;border-radius:50%;border:1px solid var(--border);background:var(--surface-2);color:#ffffff;font-size:19px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0}
+textarea{flex:1;background:transparent;border:none;color:#ffffff;font-family:inherit;font-size:14.5px;line-height:1.45;resize:none;max-height:130px;padding:7px 4px;outline:none}
+.action-btn{width:36px;height:36px;border-radius:50%;border:none;background:#ffffff;color:#000000;font-weight:700;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:transform 0.12s}
+.action-btn:active{transform:scale(0.94)}
+.action-btn:disabled{opacity:0.4;cursor:not-allowed}
+
+/* Full-Screen Voice Conversation Overlay (ChatGPT / Claude Style) */
+.voice-overlay{position:fixed;inset:0;background:#000000;z-index:90;display:none;flex-direction:column;justify-content:space-between;padding:24px 20px 36px;text-align:center}
+.voice-overlay.show{display:flex}
+.voice-top{display:flex;justify-content:space-between;align-items:center}
+.voice-status{font-size:14px;color:var(--muted);font-weight:500}
+.voice-center{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:28px;my:auto}
+.voice-orb{width:170px;height:170px;border-radius:50%;border:2px solid rgba(255,255,255,0.85);box-shadow:0 0 40px rgba(255,255,255,0.22),inset 0 0 30px rgba(255,255,255,0.15);display:flex;align-items:center;justify-content:center;position:relative;transition:transform 0.2s}
+.voice-orb.listening{animation:orbPulse 1.4s infinite ease-in-out}
+.voice-orb.speaking{animation:orbSpeak 0.7s infinite alternate ease-in-out;border-color:#ffffff;box-shadow:0 0 60px rgba(255,255,255,0.45)}
+@keyframes orbPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.07)}}
+@keyframes orbSpeak{0%{transform:scale(0.96)}100%{transform:scale(1.12)}}
+.voice-transcript{font-size:18px;font-weight:600;color:#ffffff;max-width:480px;line-height:1.45;min-height:52px;padding:0 12px}
+.voice-controls{display:flex;justify-content:center;align-items:center;gap:28px}
+.v-ctrl-btn{width:56px;height:56px;border-radius:50%;border:1px solid var(--border);background:var(--surface-2);color:#ffffff;font-size:20px;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.v-ctrl-btn.primary{width:68px;height:68px;background:#ffffff;color:#000000;border:none;font-size:24px}
 
 /* Modals */
-.modal{position:fixed;inset:0;background:rgba(0,0,0,0.78);backdrop-filter:blur(5px);display:none;align-items:center;justify-content:center;z-index:70;padding:16px}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,0.82);backdrop-filter:blur(5px);display:none;align-items:center;justify-content:center;z-index:70;padding:16px}
 .modal.show{display:flex}
 .modal-card{background:var(--surface);border:1px solid var(--border);border-radius:18px;width:100%;max-width:460px;padding:20px;max-height:86dvh;overflow-y:auto}
 .modal-hdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}
-.modal-hdr h3{font-size:16px;font-weight:700}
+.modal-hdr h3{font-size:16px;font-weight:700;color:#ffffff}
 .close-x{background:none;border:none;color:var(--muted);font-size:20px;cursor:pointer}
 .field{margin-bottom:12px}
 .field label{display:block;font-size:12px;color:var(--muted);margin-bottom:5px}
-.field input,.field select{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:13px;outline:none}
-.primary-btn{width:100%;padding:11px;border-radius:10px;border:none;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#fff;font-weight:600;font-size:14px;cursor:pointer;margin-top:6px}
+.field input,.field select{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:#000000;color:#ffffff;font-size:13px;outline:none}
+.primary-btn{width:100%;padding:11px;border-radius:10px;border:none;background:#ffffff;color:#000000;font-weight:700;font-size:14px;cursor:pointer;margin-top:6px}
 
 /* Subscription Cards */
 .plans{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:14px}
-.plan-card{background:var(--bg);border:1px solid var(--border);border-radius:12px;padding:10px 8px;text-align:center;cursor:pointer;transition:all 0.15s}
-.plan-card.active{border-color:var(--accent);background:rgba(124,58,237,0.15)}
-.plan-name{font-size:12.5px;font-weight:700;margin-bottom:3px}
-.plan-price{font-size:11px;color:#c4b5fd;margin-bottom:4px}
+.plan-card{background:#000000;border:1px solid var(--border);border-radius:12px;padding:10px 8px;text-align:center;cursor:pointer;transition:all 0.15s}
+.plan-card.active{border-color:#ffffff;background:var(--surface-2)}
+.plan-name{font-size:12.5px;font-weight:700;margin-bottom:3px;color:#ffffff}
+.plan-price{font-size:11px;color:#d4d4d8;margin-bottom:4px}
 .plan-desc{font-size:10px;color:var(--muted);line-height:1.3}
 
-.mem-item{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 11px;background:var(--bg);border:1px solid var(--border);border-radius:9px;margin-bottom:8px;font-size:12.5px}
+.mem-item{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 11px;background:#000000;border:1px solid var(--border);border-radius:9px;margin-bottom:8px;font-size:12.5px}
 .del-mem{background:none;border:none;color:#f87171;cursor:pointer;font-size:12px;font-weight:600}
-.pulse-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--accent);margin-right:6px;animation:pulse 1s infinite}
+.pulse-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#ffffff;margin-right:6px;animation:orbPulse 1s infinite}
 </style>
 </head>
 <body>
@@ -491,11 +535,11 @@ textarea{flex:1;background:transparent;border:none;color:var(--text);font-family
     <span style="font-weight:700;font-size:15px">Bris Workspace</span>
     <button class="close-x" onclick="toggleDrawer()">✕</button>
   </div>
-  <button class="new-chat-btn" onclick="newChat()">+ New Chat</button>
+  <button class="new-chat-btn" id="uiNewChat" onclick="newChat()">+ New Chat</button>
   <div class="nav-label">Menu</div>
-  <div class="nav-item" onclick="openMemory()">🧠 Memory Store</div>
-  <div class="nav-item" onclick="openProfile()">👤 Profile & Avatar</div>
-  <div class="nav-item" onclick="openSettings()">⚙️ Settings & Plans</div>
+  <div class="nav-item" id="uiMemNav" onclick="openMemory()">Memory Store</div>
+  <div class="nav-item" id="uiProfNav" onclick="openProfile()">Profile & Photo</div>
+  <div class="nav-item" id="uiSetNav" onclick="openSettings()">Settings & Plans</div>
   <div class="drawer-footer">
     <div id="projBadge">Project: General</div>
     <div id="langBadge">Language: English</div>
@@ -505,23 +549,23 @@ textarea{flex:1;background:transparent;border:none;color:var(--text);font-family
 <main class="chat-wrap" id="chatWrap">
   <div class="chat-inner" id="chatInner">
     <div class="welcome" id="welcomeScreen">
-      <h1>What are we building today?</h1>
-      <p>Upload documents or images, speak your prompt, or generate downloadable Excel spreadsheets and analysis.</p>
+      <h1 id="uiWelcomeTitle">What are we building today?</h1>
+      <p id="uiWelcomeSub">Upload documents or images, start a voice conversation, or export Excel spreadsheets.</p>
       <div class="chips">
-        <div class="chip" onclick="usePrompt('Build an Excel-ready CRM table for an EV fleet business with formulas')">
-          <div class="chip-title">📊 Excel CRM Template</div>
+        <div class="chip" onclick="usePrompt('Build an Excel-ready CRM table for a fleet business with formulas')">
+          <div class="chip-title">Excel CRM Template</div>
           <div class="chip-sub">Contacts, pipeline & formulas</div>
         </div>
         <div class="chip" onclick="usePrompt('Analyze the Electric Vehicle market opportunity for commercial fleets')">
-          <div class="chip-title">⚡ EV Market Analysis</div>
+          <div class="chip-title">EV Market Analysis</div>
           <div class="chip-sub">TCO, charging & fleet strategy</div>
         </div>
         <div class="chip" onclick="usePrompt('Create a monthly cashflow and expense tracker table with formulas')">
-          <div class="chip-title">💰 Financial Tracker</div>
+          <div class="chip-title">Financial Tracker</div>
           <div class="chip-sub">Exportable .xlsx budget sheet</div>
         </div>
         <div class="chip" onclick="usePrompt('Draft a crisp B2B partnership proposal email')">
-          <div class="chip-title">✉️ B2B Outreach Draft</div>
+          <div class="chip-title">B2B Outreach Draft</div>
           <div class="chip-sub">High-converting executive pitch</div>
         </div>
       </div>
@@ -538,15 +582,53 @@ textarea{flex:1;background:transparent;border:none;color:var(--text);font-family
     </div>
     <div class="input-row">
       <input type="file" id="fileInput" hidden accept="image/*,.pdf,.docx,.txt,.csv,.md">
-      <button class="icon-btn" onclick="document.getElementById('fileInput').click()" title="Attach file or image">+</button>
-      <button class="icon-btn" id="micBtn" onclick="toggleVoiceInput()" title="Speak prompt">🎤</button>
-      <textarea id="promptInput" rows="1" placeholder="Ask or speak to Bris AI..." onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
-      <button class="send-btn" id="sendBtn" onclick="sendMessage()">↑</button>
+      <button class="attach-btn" onclick="document.getElementById('fileInput').click()" title="Attach file or image">+</button>
+      <textarea id="promptInput" rows="1" placeholder="Ask Bris AI..." onkeydown="handleKey(event)" oninput="onInputChange(this)"></textarea>
+      <button class="action-btn" id="smartActionBtn" onclick="handleSmartAction()" title="Voice mode">
+        <!-- Default: Voice Waveform Icon (switches to Send Arrow when typing) -->
+        <svg id="voiceIcon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+          <line x1="4" y1="10" x2="4" y2="14"></line>
+          <line x1="8" y1="6" x2="8" y2="18"></line>
+          <line x1="12" y1="3" x2="12" y2="21"></line>
+          <line x1="16" y1="6" x2="16" y2="18"></line>
+          <line x1="20" y1="10" x2="20" y2="14"></line>
+        </svg>
+        <svg id="sendIcon" style="display:none" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="12" y1="19" x2="12" y2="5"></line>
+          <polyline points="5 12 12 5 19 12"></polyline>
+        </svg>
+      </button>
     </div>
   </div>
 </div>
 
-<!-- Profile & Optional Avatar Modal -->
+<!-- Full-Screen Voice Mode Overlay -->
+<div class="voice-overlay" id="voiceOverlay">
+  <div class="voice-top">
+    <button class="close-x" onclick="closeVoiceMode()">←</button>
+    <span style="font-weight:700;font-size:15px">Bris Voice</span>
+    <span id="voiceLangTag" style="font-size:12px;color:var(--muted)">English</span>
+  </div>
+  <div class="voice-center">
+    <div class="voice-status" id="voiceStatus">Go ahead, I'm listening...</div>
+    <div class="voice-orb listening" id="voiceOrb">
+      <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round">
+        <line x1="4" y1="10" x2="4" y2="14"></line>
+        <line x1="8" y1="6" x2="8" y2="18"></line>
+        <line x1="12" y1="3" x2="12" y2="21"></line>
+        <line x1="16" y1="6" x2="16" y2="18"></line>
+        <line x1="20" y1="10" x2="20" y2="14"></line>
+      </svg>
+    </div>
+    <div class="voice-transcript" id="voiceTranscript">Tap the mic below or start speaking</div>
+  </div>
+  <div class="voice-controls">
+    <button class="v-ctrl-btn primary" id="vMicToggle" onclick="restartVoiceListening()">🎙️</button>
+    <button class="v-ctrl-btn" onclick="closeVoiceMode()">✕</button>
+  </div>
+</div>
+
+<!-- Profile & Optional Photo Modal -->
 <div class="modal" id="profileModal">
   <div class="modal-card">
     <div class="modal-hdr">
@@ -554,7 +636,7 @@ textarea{flex:1;background:transparent;border:none;color:var(--text);font-family
       <button class="close-x" onclick="closeModals()">✕</button>
     </div>
     <div class="field">
-      <label>Profile Photo (Optional)</label>
+      <label>Header Profile Photo (Optional)</label>
       <input type="file" id="avatarInput" accept="image/*" onchange="handleAvatarUpload(event)">
     </div>
     <div class="field"><label>Full Name</label><input id="pName" placeholder="e.g. Sserugo Blair"></div>
@@ -593,17 +675,17 @@ textarea{flex:1;background:transparent;border:none;color:var(--text);font-family
     </div>
 
     <div class="field">
-      <label>Typography / Font Style</label>
+      <label>Typography / Letter Style</label>
       <select id="sFont" onchange="applyFont(this.value)">
-        <option value="'Plus Jakarta Sans', sans-serif">Modern Geometric (Plus Jakarta Sans)</option>
-        <option value="'Inter', sans-serif">Clean UI Sans (Inter)</option>
-        <option value="'Georgia', serif">Editorial Serif (Georgia)</option>
-        <option value="'JetBrains Mono', monospace">Technical Mono (JetBrains Mono)</option>
+        <option value="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">Clean Sans (Default)</option>
+        <option value="'Georgia', 'Times New Roman', serif">Classic Editorial Serif</option>
+        <option value="ui-monospace, 'SFMono-Regular', Menlo, monospace">Technical Monospace</option>
+        <option value="'Trebuchet MS', 'Gill Sans', sans-serif">Humanist Sans</option>
       </select>
     </div>
 
     <div class="field">
-      <label>AI Response & Voice Language</label>
+      <label>Language (Interface, AI Replies & Voice)</label>
       <select id="sLang">
         <option value="English">English</option>
         <option value="Swahili">Kiswahili (Swahili)</option>
@@ -618,7 +700,7 @@ textarea{flex:1;background:transparent;border:none;color:var(--text);font-family
       </select>
     </div>
 
-    <button class="primary-btn" onclick="saveSettings()">Apply Settings</button>
+    <button class="primary-btn" onclick="saveSettings()">Save & Apply</button>
   </div>
 </div>
 
@@ -656,23 +738,144 @@ const COUNTRIES_LIST = [
   "Venezuela","Vietnam","Yemen","Zambia","Zimbabwe"
 ];
 
+const UI_STRINGS = {
+  English: {
+    welcome: "What are we building today?",
+    sub: "Upload documents or images, start a voice conversation, or export Excel spreadsheets.",
+    placeholder: "Ask Bris AI...",
+    newChat: "+ New Chat",
+    mem: "Memory Store",
+    prof: "Profile & Photo",
+    set: "Settings & Plans",
+    speechCode: "en-US"
+  },
+  Swahili: {
+    welcome: "Tunajenga nini leo?",
+    sub: "Pakia hati au picha, anza mazungumzo ya sauti, au pakua majedwali ya Excel.",
+    placeholder: "Uliza Bris AI...",
+    newChat: "+ Mazungumzo Mapya",
+    mem: "Kumbukumbu",
+    prof: "Wasifu na Picha",
+    set: "Mipangilio na Vifurushi",
+    speechCode: "sw-KE"
+  },
+  Luganda: {
+    welcome: "Tukola ki leero?",
+    sub: "Teekako ebiwandiiko oba ebifaananyi, yogera mu ddoboozi, oba funa empapula za Excel.",
+    placeholder: "Buuza Bris AI...",
+    newChat: "+ Emboozi Empya",
+    mem: "Ebikuumiddwa",
+    prof: "Ebikukwatako",
+    set: "Entegeka",
+    speechCode: "en-UG"
+  },
+  French: {
+    welcome: "Que construisons-nous aujourd'hui ?",
+    sub: "Importez des documents ou images, parlez à l'IA ou exportez des tableaux Excel.",
+    placeholder: "Demandez à Bris AI...",
+    newChat: "+ Nouvelle discussion",
+    mem: "Mémoire",
+    prof: "Profil et photo",
+    set: "Paramètres et forfaits",
+    speechCode: "fr-FR"
+  },
+  Arabic: {
+    welcome: "ماذا نبني اليوم؟",
+    sub: "ارفع المستندات أو الصور، أو ابدأ محادثة صوتية، أو صدّر جداول Excel.",
+    placeholder: "اسأل Bris AI...",
+    newChat: "+ محادثة جديدة",
+    mem: "الذاكرة",
+    prof: "الملف الشخصي",
+    set: "الإعدادات والخطط",
+    speechCode: "ar-SA"
+  },
+  Spanish: {
+    welcome: "¿Qué vamos a construir hoy?",
+    sub: "Sube documentos o imágenes, inicia una conversación de voz o exporta hojas de Excel.",
+    placeholder: "Pregunta a Bris AI...",
+    newChat: "+ Nuevo chat",
+    mem: "Memoria",
+    prof: "Perfil y foto",
+    set: "Ajustes y planes",
+    speechCode: "es-ES"
+  },
+  German: {
+    welcome: "Was bauen wir heute?",
+    sub: "Lade Dokumente oder Bilder hoch, starte ein Sprachgespräch oder exportiere Excel-Tabellen.",
+    placeholder: "Frage Bris AI...",
+    newChat: "+ Neuer Chat",
+    mem: "Speicher",
+    prof: "Profil & Foto",
+    set: "Einstellungen & Pläne",
+    speechCode: "de-DE"
+  },
+  Portuguese: {
+    welcome: "O que vamos construir hoje?",
+    sub: "Envie documentos ou imagens, inicie uma conversa por voz ou exporte planilhas Excel.",
+    placeholder: "Pergunte ao Bris AI...",
+    newChat: "+ Novo chat",
+    mem: "Memória",
+    prof: "Perfil e foto",
+    set: "Configurações e planos",
+    speechCode: "pt-PT"
+  },
+  Chinese: {
+    welcome: "今天我们要构建什么？",
+    sub: "上传文档或图片，开启语音对话，或导出 Excel 电子表格。",
+    placeholder: "询问 Bris AI...",
+    newChat: "+ 新对话",
+    mem: "记忆库",
+    prof: "个人资料与头像",
+    set: "设置与订阅",
+    speechCode: "zh-CN"
+  },
+  Hindi: {
+    welcome: "आज हम क्या बना रहे हैं?",
+    sub: "दस्तावेज़ या चित्र अपलोड करें, वॉयस बातचीत शुरू करें, या Excel शीट निर्यात करें।",
+    placeholder: "Bris AI से पूछें...",
+    newChat: "+ नई चैट",
+    mem: "मेमोरी स्टोर",
+    prof: "प्रोफ़ाइल और फ़ोटो",
+    set: "सेटिंग्स और प्लान",
+    speechCode: "hi-IN"
+  }
+};
+
 const sid = localStorage.getItem("bris_sid") || ("u_" + Math.random().toString(36).slice(2, 11));
 localStorage.setItem("bris_sid", sid);
 
 let tier = localStorage.getItem("bris_tier") || "free";
+let currentLang = localStorage.getItem("bris_lang") || "English";
 let attachedFile = null;
 let isStreaming = false;
+let voiceActive = false;
 let recognition = null;
 
 function populateCountries() {
   const sel = document.getElementById("pCountry");
   sel.innerHTML = `<option value="">Select Country...</option>` +
-    COUNTRIES_LIST.map(c => `<option value="${c}">${c}</option>`).join("");
+    COUNTRIES_LIST.map(c => `<option value="c">{c}</option>`).join("");
 }
 
 function applyFont(fontVal) {
   document.documentElement.style.setProperty("--font-main", fontVal);
   localStorage.setItem("bris_font", fontVal);
+}
+
+function applyLanguageUI(lang) {
+  currentLang = lang;
+  const t = UI_STRINGS[lang] || UI_STRINGS.English;
+  const wTitle = document.getElementById("uiWelcomeTitle");
+  const wSub = document.getElementById("uiWelcomeSub");
+  if (wTitle) wTitle.textContent = t.welcome;
+  if (wSub) wSub.textContent = t.sub;
+  document.getElementById("promptInput").placeholder = t.placeholder;
+  document.getElementById("uiNewChat").textContent = t.newChat;
+  document.getElementById("uiMemNav").textContent = t.mem;
+  document.getElementById("uiProfNav").textContent = t.prof;
+  document.getElementById("uiSetNav").textContent = t.set;
+  document.getElementById("langBadge").textContent = "Language: " + lang;
+  document.getElementById("voiceLangTag").textContent = lang;
 }
 
 function initUI() {
@@ -693,13 +896,14 @@ function initUI() {
     document.getElementById("userAv").textContent = savedName[0].toUpperCase();
   }
   if (savedAvatar) {
-    document.getElementById("userAv").innerHTML = `<img src="${savedAvatar}" alt="av">`;
+    document.getElementById("userAv").innerHTML = `<img src="\${savedAvatar}" alt="av">`;
   }
   if (savedProj) {
     document.getElementById("projBadge").textContent = "Project: " + savedProj;
   }
-  document.getElementById("langBadge").textContent = "Language: " + savedLang;
+  applyLanguageUI(savedLang);
   updateTierUI();
+  updateSmartButton();
 }
 
 function updateTierUI() {
@@ -726,272 +930,139 @@ function closeModals() {
   document.querySelectorAll(".modal").forEach(m => m.classList.remove("show"));
 }
 
-function autoResize(el) {
+/* Smart Action Button: Voice Waveform when empty -> Send Arrow when typing/attached */
+function onInputChange(el) {
   el.style.height = "auto";
   el.style.height = Math.min(el.scrollHeight, 130) + "px";
+  updateSmartButton();
+}
+
+function updateSmartButton() {
+  const hasText = document.getElementById("promptInput").value.trim().length > 0;
+  const hasContent = hasText || Boolean(attachedFile);
+  document.getElementById("voiceIcon").style.display = hasContent ? "none" : "block";
+  document.getElementById("sendIcon").style.display = hasContent ? "block" : "none";
+  document.getElementById("smartActionBtn").title = hasContent ? "Send message" : "Start Voice Conversation";
+}
+
+function handleSmartAction() {
+  const hasText = document.getElementById("promptInput").value.trim().length > 0;
+  if (hasText || attachedFile) {
+    sendMessage();
+  } else {
+    openVoiceMode();
+  }
 }
 
 function handleKey(e) {
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
-    sendMessage();
+    if (document.getElementById("promptInput").value.trim() || attachedFile) {
+      sendMessage();
+    }
   }
 }
 
 function usePrompt(txt) {
   const inp = document.getElementById("promptInput");
   inp.value = txt;
-  autoResize(inp);
+  onInputChange(inp);
   sendMessage();
 }
 
-/* Voice Listening (Speech-to-Text) */
-function toggleVoiceInput() {
+/* Full-Screen Conversational Voice Mode */
+function openVoiceMode() {
   const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SpeechRec) {
-    alert("Voice input is not supported in this browser. Try Chrome or Edge.");
+    alert("Voice conversation requires Chrome, Edge, or Safari.");
     return;
   }
-  const micBtn = document.getElementById("micBtn");
+  voiceActive = true;
+  document.getElementById("voiceOverlay").classList.add("show");
+  startVoiceListening();
+}
+
+function closeVoiceMode() {
+  voiceActive = false;
   if (recognition) {
-    recognition.stop();
+    try { recognition.stop(); } catch (e) {}
     recognition = null;
-    micBtn.classList.remove("recording");
-    return;
   }
+  if ("speechSynthesis" in window) {
+    window.speechSynthesis.cancel();
+  }
+  document.getElementById("voiceOverlay").classList.remove("show");
+}
+
+function restartVoiceListening() {
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  startVoiceListening();
+}
+
+function startVoiceListening() {
+  if (!voiceActive) return;
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (recognition) {
+    try { recognition.stop(); } catch (e) {}
+  }
+
+  const orb = document.getElementById("voiceOrb");
+  const status = document.getElementById("voiceStatus");
+  const transcriptBox = document.getElementById("voiceTranscript");
+
+  orb.className = "voice-orb listening";
+  status.textContent = "Go ahead, I'm listening...";
+  transcriptBox.textContent = "";
+
   recognition = new SpeechRec();
-  recognition.lang = "en-US";
+  const langObj = UI_STRINGS[currentLang] || UI_STRINGS.English;
+  recognition.lang = langObj.speechCode;
   recognition.interimResults = true;
-  micBtn.classList.add("recording");
+  recognition.continuous = false;
+
+  let finalTranscript = "";
 
   recognition.onresult = (event) => {
-    const transcript = Array.from(event.results).map(r => r[0].transcript).join("");
-    const inp = document.getElementById("promptInput");
-    inp.value = transcript;
-    autoResize(inp);
+    let interim = "";
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      const piece = event.results[i][0].transcript;
+      if (event.results[i].isFinal) {
+        finalTranscript += piece;
+      } else {
+        interim += piece;
+      }
+    }
+    transcriptBox.textContent = finalTranscript || interim;
   };
+
   recognition.onend = () => {
-    micBtn.classList.remove("recording");
-    recognition = null;
+    if (!voiceActive) return;
+    const spoken = (finalTranscript || transcriptBox.textContent).trim();
+    if (spoken) {
+      sendVoiceQuery(spoken);
+    } else {
+      status.textContent = "Tap mic to speak";
+      orb.className = "voice-orb";
+    }
   };
+
   recognition.onerror = () => {
-    micBtn.classList.remove("recording");
-    recognition = null;
+    status.textContent = "Tap mic to try again";
+    orb.className = "voice-orb";
   };
+
   recognition.start();
 }
 
-/* Voice Speaking (Text-to-Speech) */
-function speakText(text, btn) {
-  if (!("speechSynthesis" in window)) return;
-  if (window.speechSynthesis.speaking) {
-    window.speechSynthesis.cancel();
-    btn.textContent = "🔊 Listen";
-    return;
-  }
-  const clean = text.replace(/[#*`|>_-]/g, " ");
-  const utter = new SpeechSynthesisUtterance(clean);
-  btn.textContent = "⏹ Stop";
-  utter.onend = () => { btn.textContent = "🔊 Listen"; };
-  window.speechSynthesis.speak(utter);
-}
+async function sendVoiceQuery(spokenText) {
+  const orb = document.getElementById("voiceOrb");
+  const status = document.getElementById("voiceStatus");
+  const transcriptBox = document.getElementById("voiceTranscript");
 
-/* Built-in Zero-Dependency Markdown Renderer (Never Fails on CDN) */
-function renderMarkdown(md) {
-  let html = escapeHtml(md);
+  orb.className = "voice-orb";
+  status.textContent = "Thinking...";
+  appendUserMsg(spokenText, null);
 
-  // Code blocks
-  html = html.replace(/```(\w*)\n([\s\(\S\)]*?)```/g, (_, lang, code) => {
-    return `<pre><code>${code.trim()}</code></pre>`;
-  });
-
-  // Inline code
-  html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
-
-  // Tables
-  html = html.replace(/((?:\|.*\|\n?)+)/g, (block) => {
-    const lines = block.trim().split("\n").map(l => l.trim()).filter(Boolean);
-    if (lines.length < 2 || !lines[1].includes("---")) return block;
-    const parseRow = (row) => row.replace(/^\||\|$/g, "").split("|").map(c => c.trim());
-    const headers = parseRow(lines[0]);
-    const rows = lines.slice(2).map(parseRow);
-    let t = "<table><thead><tr>" + headers.map(h => `<th>${h}</th>`).join("") + "</tr></thead><tbody>";
-    rows.forEach(r => {
-      t += "<tr>" + r.map(c => `<td>${c}</td>`).join("") + "</tr>";
-    });
-    t += "</tbody></table>";
-    return t;
-  });
-
-  // Headers
-  html = html.replace(/^### (.*)$/gm, '<h3>$1</h3>');
-  html = html.replace(/^## (.*)$/gm, '<h2>$1</h2>');
-  html = html.replace(/^# (.*)$/gm, '<h1>$1</h1>');
-
-  // Bold & Italic
-  html = html.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
-  html = html.replace(/\*(.*?)\*/g, '<em>$1</em>');
-
-  // Lists
-  html = html.replace(/^\s*[-*]\s+(.*)$/gm, '<li>$1</li>');
-  html = html.replace(/(<li>.*<\/li>\n?)+/g, '<ul>$&</ul>');
-
-  // Paragraphs / Line breaks
-  html = html.replace(/\n{2,}/g, '</p><p>');
-  html = html.replace(/\n/g, '<br>');
-  return `<p>${html}</p>`;
-}
-
-function escapeHtml(str) {
-  return str.replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
-}
-
-document.getElementById("fileInput").addEventListener("change", function(e) {
-  const file = e.target.files[0];
-  if (!file) return;
-  const reader = new FileReader();
-  reader.onload = function() {
-    const base64 = reader.result.split(",")[1];
-    const isImg = file.type.startsWith("image/");
-    attachedFile = {
-      name: file.name,
-      b64: base64,
-      isImg: isImg,
-      previewUrl: isImg ? reader.result : null
-    };
-    document.getElementById("previewName").textContent = file.name;
-    const pImg = document.getElementById("previewImg");
-    if (isImg) {
-      pImg.src = reader.result;
-      pImg.style.display = "block";
-    } else {
-      pImg.style.display = "none";
-    }
-    document.getElementById("previewBar").classList.add("show");
-  };
-  reader.readAsDataURL(file);
-});
-
-function clearFile() {
-  attachedFile = null;
-  document.getElementById("fileInput").value = "";
-  document.getElementById("previewBar").classList.remove("show");
-}
-
-function appendUserMsg(text, fileObj) {
-  const welcome = document.getElementById("welcomeScreen");
-  if (welcome) welcome.remove();
-
-  const div = document.createElement("div");
-  div.className = "msg user";
-  let mediaHtml = "";
-  if (fileObj) {
-    if (fileObj.isImg && fileObj.previewUrl) {
-      mediaHtml = `<img class="att-img" src="${fileObj.previewUrl}" alt="upload">`;
-    } else {
-      mediaHtml = `<div class="att-badge">📎 ${escapeHtml(fileObj.name)}</div>`;
-    }
-  }
-  div.innerHTML = `<div class="bubble">${mediaHtml}<div>${escapeHtml(text)}</div></div>`;
-  document.getElementById("chatInner").appendChild(div);
-  scrollBottom();
-}
-
-function createAIMsg() {
-  const div = document.createElement("div");
-  div.className = "msg ai";
-  div.innerHTML = `<div class="bubble"><span class="pulse-dot"></span><span style="color:var(--muted)">Generating response...</span></div>`;
-  document.getElementById("chatInner").appendChild(div);
-  scrollBottom();
-  return div;
-}
-
-function enhanceRenderedContent(msgDiv, rawText) {
-  const bubble = msgDiv.querySelector(".bubble");
-
-  // Attach Excel download button to every table
-  bubble.querySelectorAll("table").forEach((table, idx) => {
-    if (table.parentElement.classList.contains("table-scroll")) return;
-    const box = document.createElement("div");
-    box.className = "table-box";
-    const scroll = document.createElement("div");
-    scroll.className = "table-scroll";
-    table.parentNode.insertBefore(box, table);
-    scroll.appendChild(table);
-    box.appendChild(scroll);
-
-    const bar = document.createElement("div");
-    bar.className = "table-bar";
-    bar.innerHTML = `<span style="font-size:11px;color:var(--muted)">Ready for Excel</span>`;
-    const btn = document.createElement("button");
-    btn.className = "dl-btn";
-    btn.textContent = "⬇ Export .xlsx";
-    btn.onclick = () => {
-      if (typeof XLSX !== "undefined") {
-        const wb = XLSX.utils.table_to_book(table, { sheet: "Sheet1" });
-        XLSX.writeFile(wb, `bris_sheet_${idx + 1}.xlsx`);
-      } else {
-        exportTableCSV(table, `bris_sheet_${idx + 1}.csv`);
-      }
-    };
-    bar.appendChild(btn);
-    box.appendChild(bar);
-  });
-
-  // Add Speak & Copy actions below response
-  const actions = document.createElement("div");
-  actions.className = "msg-actions";
-
-  const speakBtn = document.createElement("button");
-  speakBtn.className = "act-btn";
-  speakBtn.textContent = "🔊 Listen";
-  speakBtn.onclick = () => speakText(rawText, speakBtn);
-
-  const copyBtn = document.createElement("button");
-  copyBtn.className = "act-btn";
-  copyBtn.textContent = "📋 Copy";
-  copyBtn.onclick = () => {
-    navigator.clipboard.writeText(rawText);
-    copyBtn.textContent = "✓ Copied";
-    setTimeout(() => copyBtn.textContent = "📋 Copy", 1500);
-  };
-
-  actions.appendChild(speakBtn);
-  actions.appendChild(copyBtn);
-  msgDiv.appendChild(actions);
-}
-
-function exportTableCSV(tableEl, filename) {
-  const rows = Array.from(tableEl.querySelectorAll("tr")).map(tr =>
-    Array.from(tr.querySelectorAll("th,td")).map(td => `"${td.innerText.replace(/"/g, '""')}"`).join(",")
-  ).join("\n");
-  const blob = new Blob([rows], { type: "text/csv" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = filename;
-  a.click();
-}
-
-function scrollBottom() {
-  const wrap = document.getElementById("chatWrap");
-  wrap.scrollTop = wrap.scrollHeight;
-}
-
-async function sendMessage() {
-  if (isStreaming) return;
-  const inp = document.getElementById("promptInput");
-  const q = inp.value.trim();
-  if (!q && !attachedFile) return;
-
-  const currentFile = attachedFile;
-  appendUserMsg(q || "Analyze this file", currentFile);
-
-  inp.value = "";
-  inp.style.height = "auto";
-  clearFile();
-
-  isStreaming = true;
-  document.getElementById("sendBtn").disabled = true;
   const aiDiv = createAIMsg();
   const aiBubble = aiDiv.querySelector(".bubble");
   let rawText = "";
@@ -1002,10 +1073,10 @@ async function sendMessage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         sid,
-        q: q || "Analyze this attachment",
+        q: spokenText,
         tier,
-        file_b64: currentFile ? currentFile.b64 : "",
-        filename: currentFile ? currentFile.name : ""
+        lang: currentLang,
+        voice_mode: true
       })
     });
 
@@ -1016,8 +1087,7 @@ async function sendMessage() {
       const { value, done } = await reader.read();
       if (done) break;
       const chunk = decoder.decode(value, { stream: true });
-      const lines = chunk.split("\n");
-      for (const line of lines) {
+      for (const line of chunk.split("\n")) {
         if (!line.startsWith("data:")) continue;
         const payload = line.slice(5).trim();
         if (payload === "[DONE]") continue;
@@ -1026,135 +1096,72 @@ async function sendMessage() {
           if (parsed.t) {
             rawText += parsed.t;
             aiBubble.innerHTML = renderMarkdown(rawText);
-            scrollBottom();
           }
         } catch (e) {}
       }
     }
     enhanceRenderedContent(aiDiv, rawText);
-  } catch (err) {
-    aiBubble.innerHTML = `<span style="color:#f87171">Network error. Please check your connection and try again.</span>`;
-  } finally {
-    isStreaming = false;
-    document.getElementById("sendBtn").disabled = false;
-    scrollBottom();
-  }
-}
 
-async function newChat() {
-  await fetch("/clear", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sid })
-  });
-  location.reload();
-}
+    if (voiceActive && "speechSynthesis" in window) {
+      status.textContent = "Speaking...";
+      orb.className = "voice-orb speaking";
+      transcriptBox.textContent = rawText;
 
-function handleAvatarUpload(e) {
-  const file = e.target.files[0];
-  if (!file) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    localStorage.setItem("bris_avatar", reader.result);
-    document.getElementById("userAv").innerHTML = `<img src="${reader.result}" alt="av">`;
-  };
-  reader.readAsDataURL(file);
-}
-
-function openProfile() {
-  if (document.getElementById("drawer").classList.contains("open")) toggleDrawer();
-  document.getElementById("pName").value = localStorage.getItem("bris_name") || "";
-  document.getElementById("pEmail").value = localStorage.getItem("bris_email") || "";
-  document.getElementById("pCountry").value = localStorage.getItem("bris_country") || "";
-  document.getElementById("pProject").value = localStorage.getItem("bris_project") || "";
-  document.getElementById("profileModal").classList.add("show");
-}
-
-async function saveProfile() {
-  const name = document.getElementById("pName").value.trim();
-  const email = document.getElementById("pEmail").value.trim();
-  const country = document.getElementById("pCountry").value.trim();
-  const project = document.getElementById("pProject").value.trim();
-
-  localStorage.setItem("bris_name", name);
-  localStorage.setItem("bris_email", email);
-  localStorage.setItem("bris_country", country);
-  localStorage.setItem("bris_project", project);
-
-  await fetch("/profile", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sid, name, email, country, project, tier })
-  });
-
-  initUI();
-  closeModals();
-}
-
-function openSettings() {
-  if (document.getElementById("drawer").classList.contains("open")) toggleDrawer();
-  document.getElementById("sLang").value = localStorage.getItem("bris_lang") || "English";
-  updateTierUI();
-  document.getElementById("settingsModal").classList.add("show");
-}
-
-async function saveSettings() {
-  const lang = document.getElementById("sLang").value;
-  localStorage.setItem("bris_lang", lang);
-
-  await fetch("/profile", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sid, lang, tier })
-  });
-
-  initUI();
-  closeModals();
-}
-
-async function openMemory() {
-  if (document.getElementById("drawer").classList.contains("open")) toggleDrawer();
-  const res = await fetch("/memory", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sid })
-  });
-  const data = await res.json();
-  const list = document.getElementById("memList");
-  list.innerHTML = "";
-
-  const all = [
-    ...data.shared.map(x => ({ ...x, pool: "shared" })),
-    ...data.project.map(x => ({ ...x, pool: "proj:" + data.project_name }))
-  ];
-
-  if (!all.length) {
-    list.innerHTML = `<div style="color:var(--muted);font-size:13px">No memories saved yet. Chat naturally and Bris AI will remember key details.</div>`;
-  } else {
-    all.forEach(item => {
-      const row = document.createElement("div");
-      row.className = "mem-item";
-      row.innerHTML = `<span>${escapeHtml(item.fact)} <small style="color:var(--muted)">(${item.pool})</small></span>`;
-      const del = document.createElement("button");
-      del.className = "del-mem";
-      del.textContent = "Delete";
-      del.onclick = async () => {
-        await fetch("/mem-edit", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sid, pool: item.pool, action: "delete", fact: item.fact })
-        });
-        openMemory();
+      const utter = new SpeechSynthesisUtterance(rawText);
+      const langObj = UI_STRINGS[currentLang] || UI_STRINGS.English;
+      utter.lang = langObj.speechCode;
+      utter.onend = () => {
+        if (voiceActive) startVoiceListening();
       };
-      row.appendChild(del);
-      list.appendChild(row);
-    });
+      window.speechSynthesis.speak(utter);
+    }
+  } catch (e) {
+    status.textContent = "Connection error";
   }
-  document.getElementById("memoryModal").classList.add("show");
 }
 
-initUI();
-</script>
-</body>
-</html>
-"""
+/* Text-to-Speech Button on Chat Bubbles */
+function speakText(text, btn) {
+  if (!("speechSynthesis" in window)) return;
+  if (window.speechSynthesis.speaking) {
+    window.speechSynthesis.cancel();
+    btn.textContent = "Listen";
+    return;
+  }
+  const clean = text.replace(/[#*`|>_-]/g, " ");
+  const utter = new SpeechSynthesisUtterance(clean);
+  const langObj = UI_STRINGS[currentLang] || UI_STRINGS.English;
+  utter.lang = langObj.speechCode;
+  btn.textContent = "Stop";
+  utter.onend = () => { btn.textContent = "Listen"; };
+  window.speechSynthesis.speak(utter);
+}
+
+/* Built-in Zero-Dependency Markdown Renderer */
+function renderMarkdown(md) {
+  let html = escapeHtml(md);
+
+  html = html.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    return `<pre><code>\${code.trim()}</code></pre>`;
+  });
+
+  html = html.replace(/`([^`]+)`/g, '<code>\$1</code>');
+
+  html = html.replace(/((?:\|.*\|\n?)+)/g, (block) => {
+    const lines = block.trim().split("\n").map(l => l.trim()).filter(Boolean);
+    if (lines.length < 2 || !lines[1].includes("---")) return block;
+    const parseRow = (row) => row.replace(/^\||\|\$/g, "").split("|").map(c => c.trim());
+    const headers = parseRow(lines[0]);
+    const rows = lines.slice(2).map(parseRow);
+    let t = "<table><thead><tr>" + headers.map(h => `<th>${h}</th>`).join("") + "</tr></thead><tbody>";
+    rows.forEach(r => {
+      t += "<tr>" + r.map(c => `<td>${c}</td>`).join("") + "</tr>";
+    });
+    t += "</tbody></table>";
+    return t;
+  });
+
+  html = html.replace(/^### (.*)\$/gm, '<h3>\$1</h3>');
+  html = html.replace(/^## (.*)\$/gm, '<h2>\$1</h2>');
+  html = html.replace(/^# (.*)\$/gm, '<h1>\$1</h1>');
+  html
