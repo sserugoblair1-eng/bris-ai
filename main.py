@@ -1165,3 +1165,4 @@ function renderMarkdown(md) {
   html = html.replace(/^## (.*)\$/gm, '<h2>\$1</h2>');
   html = html.replace(/^# (.*)\$/gm, '<h1>\$1</h1>');
   html
+)))
