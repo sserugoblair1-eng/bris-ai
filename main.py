@@ -445,4 +445,5 @@ async function send(){if(busy)return;const i=document.getElementById("inp"),q=i.
 async function nChat(){if(busy)return;const r=await fetch("/new-chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({uid})});const d=await r.json();cid=d.thread.id;localStorage.setItem("bris_cid",cid);rChats(d.chats||[]);showW();if(document.getElementById("dr").classList.contains("open"))tdr()}
 function oVm(){const SR=window.SpeechRecognition||window.webkitSpeechRecognition;if(!SR){alert("Use Chrome or Safari for Voice Mode.");return}vOn=true;document.getElementById("vo").classList.add("show");rVl()}
 function cVm(){vOn=false;if(rec){try{rec.stop()}catch(e){}rec=null}speechSynthesis.cancel();document.getElementById("vo").classList.remove("show")}
-function rVl(){if(!vOn)return;speechSynthesis.cancel();const SR=window.SpeechRecognition||window.webkitSpeechRecognition;if(rec){try{rec.stop()}catch(e){}}const orb=document.get
+function rVl(){if(!vOn)return;speechSynthesis.cancel();const SR=window.SpeechRecognition||window.webkitSpeechRecognition;if(rec){try{rec.stop()}catch(e){}}const orb=document.get'
+"""
