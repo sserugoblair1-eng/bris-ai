@@ -1,6 +1,6 @@
-import os, json, base64, datetime
+import os, json, base64, datetime, uuid
 from io import BytesIO
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, BackgroundTasks
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from groq import Groq
 from ddgs import DDGS
@@ -16,7 +16,8 @@ db = Redis(
 
 PRIMARY = "openai/gpt-oss-120b"
 VISION_MODEL = "qwen/qwen3.8-27b"
-FALLBACK = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
+FAST_MODEL = "openai/gpt-oss-20b"
+FALLBACK = [FAST_MODEL, VISION_MODEL]
 TODAY = datetime.date.today().strftime("%B %d, %Y")
 
 try:
@@ -25,6 +26,12 @@ try:
 except Exception as e:
     LIVE_MODELS = set()
     print("Groq startup check:", e, flush=True)
+
+
+def pick_fast_model():
+    if not LIVE_MODELS or FAST_MODEL in LIVE_MODELS:
+        return FAST_MODEL
+    return next(iter(LIVE_MODELS), PRIMARY)
 
 
 def search(q, n=4):
@@ -53,82 +60,177 @@ def read_file(fn, raw):
         return ""
 
 
-def get_s(sid):
-    d = db.get(f"session:{sid}")
-    s = json.loads(d) if d else {"messages": [], "country": "", "name": "", "email": "", "lang": "English", "project": "", "tier": "free"}
-    s["sid"] = sid
-    return s
+# --- User Profile & Workspace Storage ---
+def get_user(uid):
+    d = db.get(f"user:{uid}")
+    u = json.loads(d) if d else {
+        "name": "", "email": "", "country": "", "lang": "English",
+        "project": "General", "tier": "free", "active_chat": ""
+    }
+    u["uid"] = uid
+    return u
 
 
-def save_s(sid, s):
-    s["messages"] = s["messages"][-50:]
-    db.set(f"session:{sid}", json.dumps(s))
+def save_user(uid, u):
+    db.set(f"user:{uid}", json.dumps(u))
 
 
-def get_mem(sid, pool="shared"):
-    d = db.get(f"mem:{sid}:{pool}")
+# --- Multi-Chat Thread Storage ---
+def get_chat_index(uid):
+    d = db.get(f"chats:{uid}")
     return json.loads(d) if d else []
 
 
-def save_mem(sid, pool, entries):
-    db.set(f"mem:{sid}:{pool}", json.dumps(entries))
+def save_chat_index(uid, idx):
+    db.set(f"chats:{uid}", json.dumps(idx[:40]))
 
 
-def extract_facts(sid, q, reply):
+def get_thread(uid, cid):
+    if not cid:
+        return {"id": "", "title": "New Chat", "project": "General", "messages": [], "updated": TODAY}
+    d = db.get(f"thread:{uid}:{cid}")
+    return json.loads(d) if d else {"id": cid, "title": "New Chat", "project": "General", "messages": [], "updated": TODAY}
+
+
+def save_thread(uid, thread):
+    cid = thread["id"]
+    thread["messages"] = thread["messages"][-60:]
+    thread["updated"] = datetime.datetime.now().strftime("%b %d, %H:%M")
+    db.set(f"thread:{uid}:{cid}", json.dumps(thread))
+
+    idx = get_chat_index(uid)
+    idx = [c for c in idx if c["id"] != cid]
+    idx.insert(0, {
+        "id": cid,
+        "title": thread.get("title") or "New Chat",
+        "project": thread.get("project") or "General",
+        "updated": thread["updated"]
+    })
+    save_chat_index(uid, idx)
+
+
+# --- Long-Term Memory Store ---
+def get_mem(uid, pool="shared"):
+    d = db.get(f"mem:{uid}:{pool}")
+    return json.loads(d) if d else []
+
+
+def save_mem(uid, pool, entries):
+    db.set(f"mem:{uid}:{pool}", json.dumps(entries[:50]))
+
+
+def background_post_process(uid, cid, q, reply):
+    # 1. Auto-title the conversation if it still has the default title
     try:
-        m = "openai/gpt-oss-20b" if (not LIVE_MODELS or "openai/gpt-oss-20b" in LIVE_MODELS) else PRIMARY
+        thread = get_thread(uid, cid)
+        if thread.get("title") in ("", "New Chat") and len(thread.get("messages", [])) >= 2:
+            tr = client.chat.completions.create(
+                model=pick_fast_model(),
+                max_tokens=20,
+                temperature=0.3,
+                messages=[
+                    {"role": "system", "content": "Generate a concise 2 to 5 word topic title for this conversation. Output ONLY the title text without quotes or punctuation."},
+                    {"role": "user", "content": f"User: {q[:250]}\nAssistant: {reply[:250]}"}
+                ]
+            )
+            title = tr.choices[0].message.content.strip().strip('"\'.')[:42]
+            if title:
+                thread["title"] = title
+                save_thread(uid, thread)
+    except Exception as e:
+        print("Auto-title error:", e, flush=True)
+
+    # 2. Extract long-term user facts into Shared or Project memory
+    try:
         r = client.chat.completions.create(
-            model=m, max_tokens=160, temperature=0,
+            model=pick_fast_model(),
+            max_tokens=220,
+            temperature=0,
             messages=[
-                {"role": "system", "content": f'Date: {TODAY}. Extract 0-2 user facts as JSON [{{"fact":"...","cat":"role|preference|project|location|other"}}]. Never store IDs/passwords/politics/religion. Return [] if none.'},
-                {"role": "user", "content": f"Q: {q[:350]}\nA: {reply[:350]}"}
+                {
+                    "role": "system",
+                    "content": (
+                        f"Current date: {TODAY}. Extract 0-3 durable, long-term facts about the user, their business, "
+                        "goals, location, or preferences from this exchange. "
+                        'Return ONLY a valid JSON array like [{"fact":"User runs Blair Motors","cat":"project"}]. '
+                        "Valid categories: role, preference, project, location, other. "
+                        "Never store passwords, government IDs, politics, or religion. If nothing worth remembering, return []."
+                    )
+                },
+                {"role": "user", "content": f"User: {q[:450]}\nAssistant: {reply[:450]}"}
             ]
         )
-        txt = r.choices[0].message.content.strip()
-        if txt.startswith("["):
-            facts = json.loads(txt)
-            s = get_s(sid)
-            pool = f"proj:{s['project']}" if s.get("project") else "shared"
-            cur = get_mem(sid, pool)
+        raw = r.choices[0].message.content.strip()
+        start, end = raw.find("["), raw.rfind("]")
+        if start != -1 and end != -1:
+            facts = json.loads(raw[start:end + 1])
+            u = get_user(uid)
+            proj = u.get("project") or "General"
+            pool = f"proj:{proj}" if proj != "General" else "shared"
+            cur = get_mem(uid, pool)
+            changed = False
             for f in facts:
-                if f.get("fact") and f.get("cat") not in {"government_id", "passport", "ssn", "politics", "religion"}:
-                    if not any(f["fact"].lower() in e["fact"].lower() for e in cur):
-                        cur.append({"fact": f["fact"], "cat": f.get("cat", "other"), "ts": TODAY})
-            save_mem(sid, pool, cur[-30:])
-    except Exception:
-        pass
+                fact_txt = str(f.get("fact", "")).strip()
+                cat = str(f.get("cat", "other")).lower()
+                if fact_txt and cat not in {"government_id", "passport", "ssn", "politics", "religion"}:
+                    if not any(fact_txt.lower() in e["fact"].lower() or e["fact"].lower() in fact_txt.lower() for e in cur):
+                        cur.append({"fact": fact_txt, "cat": cat, "ts": TODAY})
+                        changed = True
+            if changed:
+                save_mem(uid, pool, cur)
+    except Exception as e:
+        print("Memory extract error:", e, flush=True)
 
 
-def build_system(s, req_lang="", voice=False):
-    sid = s.get("sid", "default")
-    mem = (get_mem(sid, f"proj:{s['project']}") if s.get("project") else []) + get_mem(sid, "shared")
-    mem_txt = "\n".join(f"- {e['fact']}" for e in mem[:10])
-    lang = req_lang or s.get("lang") or "English"
+def build_system(u, req_lang="", voice=False):
+    uid = u["uid"]
+    proj = u.get("project") or "General"
+    proj_mem = get_mem(uid, f"proj:{proj}") if proj != "General" else []
+    shared_mem = get_mem(uid, "shared")
+    combined = (proj_mem + shared_mem)[:15]
+    mem_txt = "\n".join(f"- [{e.get('cat','note')}] {e['fact']}" for e in combined)
+    lang = req_lang or u.get("lang") or "English"
+
     v_rule = (
         "VOICE MODE: Reply conversationally in 2-4 natural sentences with NO markdown, asterisks, or tables."
         if voice else
-        "Write complete, well-structured Markdown directly. NEVER tell users to copy-paste into Word/Notepad and NEVER generate fake data: base64 download links—the interface already provides one-click PDF, Word, and Excel export buttons below every message."
+        "Write clean Markdown directly. NEVER tell users to copy-paste into Word/Notepad and NEVER generate fake data: base64 download links—the UI has built-in PDF, Word, and Excel export buttons."
     )
-    return f"""Current date: {TODAY}. You are Bris AI, a crisp, executive-grade assistant.
-User: {s.get('name') or 'User'} | Country: {s.get('country') or 'Unknown'} | Language: {lang} | Plan: {(s.get('tier') or 'free').upper()} | Project: {s.get('project') or 'General'}
-Memory:\n{mem_txt or '(none)'}
+
+    return f"""Current date: {TODAY}. You are Bris AI, a crisp, high-precision executive assistant.
+User: {u.get('name') or 'User'} | Country: {u.get('country') or 'Unknown'} | Language: {lang} | Plan: {(u.get('tier') or 'free').upper()} | Active Project: {proj}
+Long-Term Memory:
+{mem_txt or '(none saved yet)'}
+
 RULES:
 1. MANDATORY LANGUAGE: Write your ENTIRE reply in {lang}, even if the user writes in English.
 2. Match user energy. Short greeting = one crisp sentence. Complex ask = deep, structured analysis.
-3. Never say "As an AI", "Great question", or apologize for file generation limits.
-4. {v_rule}
-5. Localize currency, laws, and examples to {s.get('country') or 'the user context'}."""
+3. Use Long-Term Memory naturally without reciting it robotically.
+4. Never say "As an AI", "Great question", or apologize for file generation limits.
+5. {v_rule}
+6. Localize currency, laws, and examples to {u.get('country') or 'the user context'}."""
 
 
-def stream_reply(sid, q, tier, fc="", img_b64="", req_lang="", voice=False, truncate_at=-1):
-    s = get_s(sid)
-    s["tier"] = tier
+def stream_reply(uid, cid, q, tier, fc="", img_b64="", req_lang="", voice=False, truncate_at=-1, bg_tasks=None):
+    u = get_user(uid)
+    u["tier"] = tier
     if req_lang:
-        s["lang"] = req_lang
-    if isinstance(truncate_at, int) and truncate_at >= 0:
-        s["messages"] = s["messages"][:truncate_at]
+        u["lang"] = req_lang
+    if not cid:
+        cid = "c_" + uuid.uuid4().hex[:8]
+    u["active_chat"] = cid
+    save_user(uid, u)
 
-    s["messages"].append({"role": "user", "content": f"[Attachment] {q}".strip() if (img_b64 or fc) else q})
+    thread = get_thread(uid, cid)
+    thread["id"] = cid
+    thread["project"] = u.get("project") or "General"
+
+    if isinstance(truncate_at, int) and truncate_at >= 0:
+        thread["messages"] = thread["messages"][:truncate_at]
+
+    user_display = f"[Attachment] {q}".strip() if (img_b64 or fc) else q
+    thread["messages"].append({"role": "user", "content": user_display})
+    save_thread(uid, thread)
 
     ctx = f"Document:\n{fc[:7000]}\n\n" if fc else ""
     cq = q.lower().strip().rstrip("?.!")
@@ -137,9 +239,14 @@ def stream_reply(sid, q, tier, fc="", img_b64="", req_lang="", voice=False, trun
         if sr:
             ctx += f"Web search:\n{sr}\n\n"
 
-    msgs = [{"role": "system", "content": build_system(s, req_lang, voice)}] + s["messages"][-13:-1]
+    history_msgs = [{"role": m["role"], "content": m["content"]} for m in thread["messages"][-13:-1]]
+    msgs = [{"role": "system", "content": build_system(u, req_lang, voice)}] + history_msgs
+
     if img_b64:
-        msgs.append({"role": "user", "content": [{"type": "text", "text": ctx + (q or "Analyze this image.")}, {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}}]})
+        msgs.append({"role": "user", "content": [
+            {"type": "text", "text": ctx + (q or "Analyze this image.")},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}}
+        ]})
     else:
         msgs.append({"role": "user", "content": (ctx + q) if ctx else q})
 
@@ -156,7 +263,7 @@ def stream_reply(sid, q, tier, fc="", img_b64="", req_lang="", voice=False, trun
                 d = chunk.choices[0].delta.content if chunk.choices else None
                 if d:
                     full += d
-                    yield f"data:{json.dumps({'t': d})}\n\n"
+                    yield f"data:{json.dumps({'t': d, 'cid': cid})}\n\n"
             if full:
                 break
         except Exception as e:
@@ -165,12 +272,17 @@ def stream_reply(sid, q, tier, fc="", img_b64="", req_lang="", voice=False, trun
 
     if not full:
         full = f"Error: {err}"
-        yield f"data:{json.dumps({'t': full})}\n\n"
+        yield f"data:{json.dumps({'t': full, 'cid': cid})}\n\n"
 
-    yield "data:[DONE]\n\n"
-    s["messages"].append({"role": "assistant", "content": full})
-    save_s(sid, s)
-    extract_facts(sid, q, full)
+    thread["messages"].append({"role": "assistant", "content": full})
+    save_thread(uid, thread)
+
+    if bg_tasks is not None:
+        bg_tasks.add_task(background_post_process, uid, cid, q, full)
+    else:
+        background_post_process(uid, cid, q, full)
+
+    yield f"data:{json.dumps({'done': True, 'cid': cid, 'title': get_thread(uid, cid).get('title', 'New Chat')})}\n\n"
 
 
 app = FastAPI()
@@ -190,7 +302,7 @@ def manifest():
         "display": "standalone",
         "background_color": "#000000",
         "theme_color": "#000000",
-        "description": "High-precision AI workspace for analysis, voice, and documents."
+        "description": "High-precision AI workspace with persistent memory and document tools."
     })
 
 
@@ -199,8 +311,62 @@ def index():
     return HTML
 
 
+@app.post("/init")
+async def init_workspace(request: Request):
+    b = await request.json()
+    uid = b.get("uid", "default")
+    u = get_user(uid)
+    chats = get_chat_index(uid)
+    active_cid = b.get("cid") or u.get("active_chat") or (chats[0]["id"] if chats else "")
+    thread = get_thread(uid, active_cid) if active_cid else {"id": "", "title": "New Chat", "project": u.get("project", "General"), "messages": []}
+    return {"user": u, "chats": chats, "active_thread": thread}
+
+
+@app.post("/new-chat")
+async def create_new_chat(request: Request):
+    b = await request.json()
+    uid = b.get("uid", "default")
+    u = get_user(uid)
+    cid = "c_" + uuid.uuid4().hex[:8]
+    u["active_chat"] = cid
+    save_user(uid, u)
+    thread = {"id": cid, "title": "New Chat", "project": u.get("project") or "General", "messages": []}
+    save_thread(uid, thread)
+    return {"thread": thread, "chats": get_chat_index(uid)}
+
+
+@app.post("/switch-chat")
+async def switch_chat(request: Request):
+    b = await request.json()
+    uid, cid = b.get("uid", "default"), b.get("cid", "")
+    u = get_user(uid)
+    u["active_chat"] = cid
+    save_user(uid, u)
+    return {"thread": get_thread(uid, cid)}
+
+
+@app.post("/chat-action")
+async def chat_action(request: Request):
+    b = await request.json()
+    uid, cid, act = b.get("uid", "default"), b.get("cid", ""), b.get("action", "")
+    idx = get_chat_index(uid)
+    if act == "delete":
+        db.delete(f"thread:{uid}:{cid}")
+        idx = [c for c in idx if c["id"] != cid]
+        save_chat_index(uid, idx)
+        u = get_user(uid)
+        if u.get("active_chat") == cid:
+            u["active_chat"] = idx[0]["id"] if idx else ""
+            save_user(uid, u)
+    elif act == "rename" and b.get("title"):
+        t = get_thread(uid, cid)
+        t["title"] = b["title"].strip()[:50]
+        save_thread(uid, t)
+    return {"chats": get_chat_index(uid)}
+
+
 @app.post("/ask")
-async def ask(request: Request):
+async def ask(request: Request, bg_tasks: BackgroundTasks):
     b = await request.json()
     fc, img = "", ""
     if b.get("file_b64"):
@@ -215,14 +381,16 @@ async def ask(request: Request):
             fc = "[Decode error]"
     return StreamingResponse(
         stream_reply(
-            b.get("sid", "default"),
+            b.get("uid", "default"),
+            b.get("cid", ""),
             b.get("q", ""),
             b.get("tier", "free"),
             fc,
             img,
             b.get("lang", ""),
             bool(b.get("voice_mode", False)),
-            b.get("truncate_at", -1)
+            b.get("truncate_at", -1),
+            bg_tasks
         ),
         media_type="text/event-stream"
     )
@@ -231,38 +399,47 @@ async def ask(request: Request):
 @app.post("/profile")
 async def profile(request: Request):
     b = await request.json()
-    sid = b.get("sid", "default")
-    s = get_s(sid)
+    uid = b.get("uid", "default")
+    u = get_user(uid)
     for k in ["name", "email", "country", "lang", "project", "tier"]:
         if k in b and b[k] is not None:
-            s[k] = str(b[k]).strip()
-    save_s(sid, s)
-    return {"ok": True}
-
-
-@app.post("/clear")
-async def clear_chat(request: Request):
-    b = await request.json()
-    s = get_s(b.get("sid", "default"))
-    s["messages"] = []
-    save_s(b.get("sid", "default"), s)
-    return {"ok": True}
+            val = str(b[k]).strip()
+            if k == "project" and not val:
+                val = "General"
+            u[k] = val
+    save_user(uid, u)
+    return {"ok": True, "user": u}
 
 
 @app.post("/memory")
 async def memory(request: Request):
     b = await request.json()
-    sid = b.get("sid", "default")
-    proj = get_s(sid).get("project") or "general"
-    return {"shared": get_mem(sid, "shared"), "project": get_mem(sid, f"proj:{proj}"), "project_name": proj}
+    uid = b.get("uid", "default")
+    proj = get_user(uid).get("project") or "General"
+    return {
+        "shared": get_mem(uid, "shared"),
+        "project": get_mem(uid, f"proj:{proj}") if proj != "General" else [],
+        "project_name": proj
+    }
 
 
 @app.post("/mem-edit")
 async def mem_edit(request: Request):
     b = await request.json()
-    sid, pool = b.get("sid", "default"), b.get("pool", "shared")
-    entries = [e for e in get_mem(sid, pool) if e["fact"] != b.get("fact")]
-    save_mem(sid, pool, entries)
+    uid = b.get("uid", "default")
+    pool = b.get("pool", "shared")
+    act = b.get("action", "delete")
+    entries = get_mem(uid, pool)
+    if act == "delete":
+        entries = [e for e in entries if e["fact"] != b.get("fact")]
+    elif act == "add" and b.get("fact"):
+        entries.append({"fact": b["fact"].strip(), "cat": "manual", "ts": TODAY})
+    elif act == "edit" and b.get("new"):
+        for e in entries:
+            if e["fact"] == b.get("old"):
+                e["fact"] = b["new"].strip()
+                break
+    save_mem(uid, pool, entries)
     return {"ok": True}
 
 
@@ -279,11 +456,19 @@ HTML = r"""<!DOCTYPE html>
 .up{display:flex;align-items:center;gap:7px;padding:4px 11px 4px 5px;border-radius:99px;border:1px solid var(--bd);background:var(--s1);cursor:pointer;font-size:12px}
 .av{width:23px;height:23px;border-radius:50%;background:#fff;color:#000;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;overflow:hidden}.av img{width:100%;height:100%;object-fit:cover}
 .ov{position:fixed;inset:0;background:rgba(0,0,0,.82);display:none;z-index:40}.ov.show{display:block}
-.dr{position:fixed;top:0;left:-290px;width:280px;height:100dvh;background:var(--s1);border-right:1px solid var(--bd);transition:left .25s;z-index:50;display:flex;flex-direction:column;padding:18px 14px}.dr.open{left:0}
-.nc{width:100%;padding:11px;border-radius:11px;background:#fff;border:none;color:#000;font-weight:700;font-size:13px;cursor:pointer;margin:14px 0}
-.ni{padding:10px 12px;border-radius:10px;cursor:pointer;font-size:13.5px}.ni:hover{background:var(--s2)}
-.df{margin-top:auto;padding-top:12px;border-top:1px solid var(--bd);font-size:11px;color:var(--mu);line-height:1.5}
-.df a{color:#fff;text-decoration:underline;cursor:pointer;margin-right:8px}
+.dr{position:fixed;top:0;left:-310px;width:295px;height:100dvh;background:var(--s1);border-right:1px solid var(--bd);transition:left .25s;z-index:50;display:flex;flex-direction:column;padding:16px 14px}.dr.open{left:0}
+.nc{width:100%;padding:11px;border-radius:11px;background:#fff;border:none;color:#000;font-weight:700;font-size:13px;cursor:pointer;margin:12px 0}
+.ni{padding:9px 11px;border-radius:9px;cursor:pointer;font-size:13px;display:flex;align-items:center;justify-content:space-between}.ni:hover{background:var(--s2)}
+.sec-lbl{font-size:10.5px;font-weight:700;color:var(--mu);text-transform:uppercase;letter-spacing:.7px;margin:12px 8px 5px}
+.chat-list{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:3px;padding-right:2px}
+.c-item{display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:9px;cursor:pointer;font-size:12.5px;color:#d4d4d8;gap:6px}
+.c-item:hover,.c-item.active{background:var(--s2);color:#fff}
+.c-title{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.c-acts{display:flex;gap:4px;opacity:.7}.c-acts button{background:none;border:none;color:var(--mu);font-size:12px;cursor:pointer;padding:2px 4px}.c-acts button:hover{color:#fff}
+.proj-box{padding:8px 10px;border-radius:9px;background:#000;border:1px solid var(--bd);margin-top:8px;cursor:pointer;display:flex;align-items:center;justify-content:space-between;font-size:12px}
+.proj-box:hover{border-color:#fff}
+.proj-inp{width:100%;background:#000;border:1px solid #fff;color:#fff;padding:6px 8px;border-radius:7px;font-size:12px;outline:none}
+.df{padding-top:10px;border-top:1px solid var(--bd);font-size:11px;color:var(--mu);line-height:1.5;margin-top:8px}
 .cw{flex:1;overflow-y:auto;padding:20px 16px}.ci{max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:18px}
 .wl{margin:auto;text-align:center;max-width:520px;padding:24px 8px}.wl h1{font-size:24px;margin-bottom:8px}.wl p{font-size:14px;color:var(--mu);margin-bottom:22px}
 .ch{display:grid;grid-template-columns:1fr 1fr;gap:10px;text-align:left}@media(max-width:520px){.ch{grid-template-columns:1fr}}
@@ -308,29 +493,49 @@ textarea{flex:1;background:transparent;border:none;color:#fff;font-family:inheri
 .vtr{font-size:18px;font-weight:600;max-width:460px;margin:0 auto;min-height:48px}.vct{display:flex;justify-content:center;gap:26px}
 .vcb{width:56px;height:56px;border-radius:50%;border:1px solid var(--bd);background:var(--s2);color:#fff;font-size:20px;cursor:pointer}.vcb.pr{width:66px;height:66px;background:#fff;color:#000;border:none;font-size:24px}
 .md{position:fixed;inset:0;background:rgba(0,0,0,.84);display:none;align-items:center;justify-content:center;z-index:70;padding:16px}.md.show{display:flex}
-.mc{background:var(--s1);border:1px solid var(--bd);border-radius:18px;width:100%;max-width:450px;padding:20px;max-height:86dvh;overflow-y:auto}
+.mc{background:var(--s1);border:1px solid var(--bd);border-radius:18px;width:100%;max-width:460px;padding:20px;max-height:86dvh;overflow-y:auto}
 .mh{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}.cx{background:none;border:none;color:var(--mu);font-size:20px;cursor:pointer}
 .fl{margin-bottom:12px}.fl label{display:block;font-size:12px;color:var(--mu);margin-bottom:5px}.fl input,.fl select,.fl textarea{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--bd);background:#000;color:#fff;font-size:13px;outline:none}
 .pb{width:100%;padding:11px;border-radius:10px;border:none;background:#fff;color:#000;font-weight:700;font-size:14px;cursor:pointer;margin-top:6px}
 .pls{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:14px}.plc{background:#000;border:1px solid var(--bd);border-radius:12px;padding:10px 6px;text-align:center;cursor:pointer}.plc.act{border-color:#fff;background:var(--s2)}
-.mi{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 11px;background:#000;border:1px solid var(--bd);border-radius:9px;margin-bottom:8px;font-size:12.5px}
+.mi{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 11px;background:#000;border:1px solid var(--bd);border-radius:9px;margin-bottom:8px;font-size:12.5px}
+.add-mem-row{display:flex;gap:6px;margin-bottom:12px}.add-mem-row input{flex:1;padding:9px 11px;border-radius:9px;border:1px solid var(--bd);background:#000;color:#fff;font-size:12.5px;outline:none}
+.add-mem-row button{padding:0 14px;border-radius:9px;border:none;background:#fff;color:#000;font-weight:700;font-size:12px;cursor:pointer}
 </style></head><body>
 <header class="hdr"><div class="hl"><button class="mb" onclick="tdr()">☰</button><div class="br"><div class="bi">B</div><span class="bn">Bris AI</span></div></div>
 <div class="hr"><button id="tBtn" class="tb" onclick="oSet()">Free</button><div class="up" onclick="oProf()"><div class="av" id="uAv">U</div><span id="uNm">Profile</span></div></div></header>
 <div class="ov" id="ov" onclick="tdr()"></div>
-<aside class="dr" id="dr"><div style="display:flex;justify-content:space-between;align-items:center"><b>Bris Workspace</b><button class="cx" onclick="tdr()">✕</button></div>
-<button class="nc" id="uNc" onclick="nChat()">+ New Chat</button>
-<div class="ni" id="uMm" onclick="oMem()">Memory Store</div>
-<div class="ni" id="uPr" onclick="oProf()">Profile & Photo</div>
-<div class="ni" id="uSt" onclick="oSet()">Settings & Plans</div>
-<div class="ni" onclick="oLegal()">Terms, Privacy & Copyright</div>
-<div class="ni" id="instBtn" style="display:none" onclick="installPWA()">Install Web App</div>
-<div class="df"><div id="pBd">Project: General</div><div id="lBd">Language: English</div><div style="margin-top:6px">© 2026 Bris AI. All rights reserved.</div></div></aside>
-<main class="cw" id="cw"><div class="ci" id="ci"><div class="wl" id="ws"><h1 id="uWt">What are we building today?</h1><p id="uWs">Upload documents or images, start a voice conversation, or export PDF, Word, and Excel files.</p>
-<div class="ch"><div class="cp" onclick="uPr('Build an Excel-ready CRM table for a fleet business with formulas')"><b>Excel CRM Template</b><div style="font-size:11.5px;color:var(--mu)">Contacts, pipeline & formulas</div></div>
-<div class="cp" onclick="uPr('Analyze the Electric Vehicle market opportunity for commercial fleets')"><b>EV Market Analysis</b><div style="font-size:11.5px;color:var(--mu)">TCO, charging & fleet strategy</div></div>
-<div class="cp" onclick="uPr('Create a monthly cashflow and expense tracker table with formulas')"><b>Financial Tracker</b><div style="font-size:11.5px;color:var(--mu)">Exportable spreadsheet</div></div>
-<div class="cp" onclick="uPr('Draft a crisp B2B partnership proposal email')"><b>B2B Outreach Draft</b><div style="font-size:11.5px;color:var(--mu)">High-converting pitch</div></div></div></div></div></main>
+
+<aside class="dr" id="dr">
+  <div style="display:flex;justify-content:space-between;align-items:center"><b>Bris Workspace</b><button class="cx" onclick="tdr()">✕</button></div>
+  <button class="nc" id="uNc" onclick="nChat()">+ New Chat</button>
+
+  <div class="sec-lbl">Workspace Tools</div>
+  <div class="ni" id="uMm" onclick="oMem()"><span>Memory Store</span><span id="memCountBadge" style="font-size:11px;color:var(--mu)"></span></div>
+  <div class="ni" id="uPr" onclick="oProf()"><span>Profile & Photo</span></div>
+  <div class="ni" id="uSt" onclick="oSet()"><span>Settings & Plans</span></div>
+  <div class="ni" onclick="oLegal()"><span>Terms & Copyright</span></div>
+  <div class="ni" id="instBtn" style="display:none" onclick="installPWA()"><span>Install Web App</span></div>
+
+  <div class="sec-lbl">Active Project (Click to edit)</div>
+  <div id="projContainer">
+    <div class="proj-box" onclick="editProjectInline()">
+      <span id="pBd">General</span>
+      <span style="font-size:11px;color:var(--mu)">Edit</span>
+    </div>
+  </div>
+
+  <div class="sec-lbl">Recent Chats</div>
+  <div class="chat-list" id="chatList"></div>
+
+  <div class="df">
+    <div id="lBd">Language: English</div>
+    <div style="margin-top:4px">© 2026 Bris AI. All rights reserved.</div>
+  </div>
+</aside>
+
+<main class="cw" id="cw"><div class="ci" id="ci"></div></main>
+
 <div class="cmpw"><div class="cmp"><div class="pbar" id="pb"><img id="pi" src="" style="display:none"><span id="pn" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span><button class="cx" style="font-size:15px" onclick="cFl()">✕</button></div>
 <div class="irow"><input type="file" id="fi" hidden accept="image/*,.pdf,.docx,.txt,.csv,.md"><button class="atb" onclick="document.getElementById('fi').click()">+</button>
 <textarea id="inp" rows="1" placeholder="Ask Bris AI..." onkeydown="hk(event)" oninput="oic(this)"></textarea>
@@ -356,7 +561,10 @@ textarea{flex:1;background:transparent;border:none;color:#fff;font-family:inheri
 <div class="fl"><label>Language (UI, AI Replies & Voice)</label><select id="sLg"><option>English</option><option>Swahili</option><option>Luganda</option><option>French</option><option>Arabic</option><option>Spanish</option><option>German</option><option>Portuguese</option><option>Chinese</option><option>Hindi</option></select></div>
 <button class="pb" onclick="sSet()">Save & Apply</button></div></div>
 
-<div class="md" id="mMd"><div class="mc"><div class="mh"><h3>Memory Store</h3><button class="cx" onclick="cMd()">✕</button></div><div id="mLs"></div></div></div>
+<div class="md" id="mMd"><div class="mc"><div class="mh"><h3>Long-Term Memory Store</h3><button class="cx" onclick="cMd()">✕</button></div>
+<p style="font-size:12px;color:var(--mu);margin-bottom:10px">Persistent facts Bris AI remembers across all chats & sessions.</p>
+<div class="add-mem-row"><input id="newMemInp" placeholder="Add a fact (e.g. I run Blair Motors in Uganda)"><button onclick="addManualMem()">+ Add</button></div>
+<div id="mLs"></div></div></div>
 
 <div class="md" id="eMd"><div class="mc"><div class="mh"><h3>Edit Message</h3><button class="cx" onclick="cMd()">✕</button></div>
 <div class="fl"><textarea id="eTx" rows="4" style="resize:vertical"></textarea></div>
@@ -366,7 +574,7 @@ textarea{flex:1;background:transparent;border:none;color:#fff;font-family:inheri
 <div style="font-size:12.5px;color:#d4d4d8;line-height:1.6">
 <p style="margin-bottom:8px"><b>Copyright © 2026 Bris AI.</b> All software, interface design, and proprietary workflows are protected under applicable copyright laws.</p>
 <p style="margin-bottom:8px"><b>Output Ownership & Parameters:</b> You retain rights to your inputs and exported documents. AI-generated outputs are provided for informational and drafting purposes; independently verify financial, legal, medical, and engineering figures.</p>
-<p><b>Privacy & Data:</b> Session memory and profile preferences are stored strictly to personalize your workspace and may be deleted anytime from Memory Store.</p>
+<p><b>Privacy & Data:</b> Long-term memory and chat history are stored strictly to personalize your workspace and may be edited or deleted anytime.</p>
 </div></div></div>
 
 <script>
@@ -383,21 +591,142 @@ const UI={
   Chinese:{w:"今天我们要构建什么？",s:"上传文档或图片，开启语音对话，或导出 PDF、Word 和 Excel 文件。",p:"询问 Bris AI...",n:"+ 新对话",m:"记忆库",pr:"个人资料与头像",st:"设置与订阅",c:"zh-CN"},
   Hindi:{w:"आज हम क्या बना रहे हैं?",s:"दस्तावेज़ अपलोड करें, वॉयस शुरू करें, या PDF, Word और Excel निर्यात करें।",p:"Bris AI से पूछें...",n:"+ नई चैट",m:"मेमोरी स्टोर",pr:"प्रोफ़ाइल और फ़ोटो",st:"सेटिंग्स और प्लान",c:"hi-IN"}
 };
-const sid=localStorage.getItem("bris_sid")||("u_"+Math.random().toString(36).slice(2,11));localStorage.setItem("bris_sid",sid);
-let tier=localStorage.getItem("bris_tier")||"free",lang=localStorage.getItem("bris_lang")||"English",att=null,busy=false,vOn=false,rec=null,msgIdx=0,editTarget=null,deferredPrompt=null;
 
-window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();deferredPrompt=e;document.getElementById("instBtn").style.display="block"});
+const uid=localStorage.getItem("bris_uid")||localStorage.getItem("bris_sid")||("u_"+Math.random().toString(36).slice(2,11));
+localStorage.setItem("bris_uid",uid);
+let activeCid=localStorage.getItem("bris_cid")||"";
+let tier=localStorage.getItem("bris_tier")||"free";
+let lang=localStorage.getItem("bris_lang")||"English";
+let currentProject=localStorage.getItem("bris_project")||"General";
+let att=null,busy=false,vOn=false,rec=null,msgIdx=0,editTarget=null,deferredPrompt=null;
+
+window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();deferredPrompt=e;document.getElementById("instBtn").style.display="flex"});
 function installPWA(){if(deferredPrompt){deferredPrompt.prompt();deferredPrompt=null}}
 
-function init(){
+async function init(){
   document.getElementById("pCo").innerHTML=`<option value="">Select Country...</option>`+CS.map(c=>`<option>${c}</option>`).join("");
   const sf=localStorage.getItem("bris_font");if(sf){aFn(sf);document.getElementById("sFn").value=sf}
-  const sn=localStorage.getItem("bris_name"),sa=localStorage.getItem("bris_avatar"),sp=localStorage.getItem("bris_project");
-  if(sn){document.getElementById("uNm").textContent=sn.split(" ")[0];document.getElementById("uAv").textContent=sn[0].toUpperCase()}
-  if(sa)document.getElementById("uAv").innerHTML=`<img src="${sa}">`;
-  if(sp)document.getElementById("pBd").textContent="Project: "+sp;
+  const sa=localStorage.getItem("bris_avatar");if(sa)document.getElementById("uAv").innerHTML=`<img src="${sa}">`;
   aLg(lang);uTi();uSb();
+
+  try{
+    const res=await fetch("/init",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({uid,cid:activeCid})});
+    const data=await res.json();
+    const u=data.user||{};
+    if(u.name){localStorage.setItem("bris_name",u.name);document.getElementById("uNm").textContent=u.name.split(" ")[0];if(!sa)document.getElementById("uAv").textContent=u.name[0].toUpperCase()}
+    if(u.country)localStorage.setItem("bris_country",u.country);
+    if(u.email)localStorage.setItem("bris_email",u.email);
+    if(u.project){currentProject=u.project;localStorage.setItem("bris_project",u.project);document.getElementById("pBd").textContent=u.project}
+    if(u.lang){aLg(u.lang);localStorage.setItem("bris_lang",u.lang)}
+    if(u.tier){tier=u.tier;localStorage.setItem("bris_tier",u.tier);uTi()}
+
+    renderChatList(data.chats||[]);
+    const th=data.active_thread||{};
+    if(th.id){activeCid=th.id;localStorage.setItem("bris_cid",activeCid)}
+    if(th.messages&&th.messages.length){renderThreadMessages(th.messages)}
+    else{showWelcome()}
+  }catch(e){showWelcome()}
 }
+
+function showWelcome(){
+  msgIdx=0;
+  const t=UI[lang]||UI.English;
+  document.getElementById("ci").innerHTML=`<div class="wl" id="ws"><h1 id="uWt">${t.w}</h1><p id="uWs">${t.s}</p>
+<div class="ch"><div class="cp" onclick="uPr('Build an Excel-ready CRM table for a fleet business with formulas')"><b>Excel CRM Template</b><div style="font-size:11.5px;color:var(--mu)">Contacts, pipeline & formulas</div></div>
+<div class="cp" onclick="uPr('Analyze the Electric Vehicle market opportunity for commercial fleets')"><b>EV Market Analysis</b><div style="font-size:11.5px;color:var(--mu)">TCO, charging & fleet strategy</div></div>
+<div class="cp" onclick="uPr('Create a monthly cashflow and expense tracker table with formulas')"><b>Financial Tracker</b><div style="font-size:11.5px;color:var(--mu)">Exportable spreadsheet</div></div>
+<div class="cp" onclick="uPr('Draft a crisp B2B partnership proposal email')"><b>B2B Outreach Draft</b><div style="font-size:11.5px;color:var(--mu)">High-converting pitch</div></div></div></div>`;
+}
+
+function renderThreadMessages(msgs){
+  document.getElementById("ci").innerHTML="";
+  msgIdx=0;
+  let lastPrompt="";
+  msgs.forEach(m=>{
+    if(m.role==="user"){
+      lastPrompt=m.content;
+      addU(m.content,null,msgIdx++);
+    }else if(m.role==="assistant"){
+      const uIdx=msgIdx-1;
+      const ad=addA(msgIdx++);
+      ad.querySelector(".bb").innerHTML=md(m.content);
+      enh(ad,m.content,lastPrompt,uIdx);
+    }
+  });
+  sb();
+}
+
+function renderChatList(chats){
+  const box=document.getElementById("chatList");
+  box.innerHTML="";
+  if(!chats.length){box.innerHTML=`<div style="font-size:12px;color:var(--mu);padding:8px">No saved chats yet.</div>`;return}
+  chats.forEach(c=>{
+    const row=document.createElement("div");
+    row.className="c-item"+(c.id===activeCid?" active":"");
+    row.innerHTML=`<span class="c-title" onclick="switchThread('${c.id}')">${esc(c.title||"New Chat")}</span>
+      <div class="c-acts">
+        <button title="Rename" onclick="renameThread('${c.id}','${esc(c.title||"New Chat")}')">✎</button>
+        <button title="Delete" onclick="deleteThread('${c.id}')">✕</button>
+      </div>`;
+    box.appendChild(row);
+  });
+}
+
+async function refreshChatList(){
+  const res=await fetch("/init",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({uid,cid:activeCid})});
+  const d=await res.json();
+  renderChatList(d.chats||[]);
+}
+
+async function switchThread(cid){
+  if(busy)return;
+  activeCid=cid;localStorage.setItem("bris_cid",cid);
+  const res=await fetch("/switch-chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({uid,cid})});
+  const d=await res.json();
+  const th=d.thread||{};
+  if(th.messages&&th.messages.length)renderThreadMessages(th.messages);
+  else showWelcome();
+  await refreshChatList();
+  if(document.getElementById("dr").classList.contains("open"))tdr();
+}
+
+async function renameThread(cid,oldTitle){
+  const nt=prompt("Rename chat:",oldTitle);
+  if(!nt||!nt.trim())return;
+  const res=await fetch("/chat-action",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({uid,cid,action:"rename",title:nt.trim()})});
+  const d=await res.json();
+  renderChatList(d.chats||[]);
+}
+
+async function deleteThread(cid){
+  const res=await fetch("/chat-action",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({uid,cid,action:"delete"})});
+  const d=await res.json();
+  const chats=d.chats||[];
+  if(cid===activeCid){
+    if(chats.length){await switchThread(chats[0].id)}
+    else{activeCid="";localStorage.removeItem("bris_cid");showWelcome()}
+  }
+  renderChatList(chats);
+}
+
+/* Inline Click-to-Edit Active Project */
+function editProjectInline(){
+  const box=document.getElementById("projContainer");
+  box.innerHTML=`<input class="proj-inp" id="inlineProjInp" value="${esc(currentProject)}" placeholder="Project name..." onkeydown="if(event.key==='Enter')saveInlineProject()" onblur="saveInlineProject()">`;
+  const inp=document.getElementById("inlineProjInp");
+  inp.focus();inp.select();
+}
+
+async function saveInlineProject(){
+  const inp=document.getElementById("inlineProjInp");
+  if(!inp)return;
+  const val=inp.value.trim()||"General";
+  currentProject=val;
+  localStorage.setItem("bris_project",val);
+  document.getElementById("projContainer").innerHTML=`<div class="proj-box" onclick="editProjectInline()"><span id="pBd">${esc(val)}</span><span style="font-size:11px;color:var(--mu)">Edit</span></div>`;
+  await fetch("/profile",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({uid,project:val})});
+}
+
 function aFn(v){document.documentElement.style.setProperty("--fn",v);localStorage.setItem("bris_font",v)}
 function aLg(l){lang=l;const t=UI[l]||UI.English;if(document.getElementById("uWt"))document.getElementById("uWt").textContent=t.w;if(document.getElementById("uWs"))document.getElementById("uWs").textContent=t.s;document.getElementById("inp").placeholder=t.p;document.getElementById("uNc").textContent=t.n;document.getElementById("uMm").textContent=t.m;document.getElementById("uPr").textContent=t.pr;document.getElementById("uSt").textContent=t.st;document.getElementById("lBd").textContent="Language: "+l;document.getElementById("vlt").textContent=l}
 function uTi(){const b=document.getElementById("tBtn");b.textContent=tier;b.classList.toggle("pro",tier!=="free");document.querySelectorAll(".plc").forEach(e=>e.classList.remove("act"));const a=document.getElementById("pl-"+tier);if(a)a.classList.add("act")}
@@ -409,9 +738,8 @@ function uSb(){const h=document.getElementById("inp").value.trim().length>0||Boo
 function hsa(){if(document.getElementById("inp").value.trim()||att)send();else oVm()}
 function hk(e){if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();if(document.getElementById("inp").value.trim()||att)send()}}
 function uPr(t){const i=document.getElementById("inp");i.value=t;oic(i);send()}
-function esc(s){return s.replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}
+function esc(s){return String(s).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}
 
-/* Smart Multilingual Speech Engine (Handles devices missing specific language packs) */
 function speakOut(text,onDone){
   if(!("speechSynthesis"in window)){if(onDone)onDone();return}
   window.speechSynthesis.cancel();
@@ -431,121 +759,6 @@ function speakOut(text,onDone){
 if("speechSynthesis"in window)window.speechSynthesis.onvoiceschanged=()=>window.speechSynthesis.getVoices();
 
 function md(t){
-  let h=esc(t).replace(/```(\w*)\n([\s\(\S\)]*?)```/g,(_,l,c)=>`<pre><code>${c.trim()}</code></pre>`).replace(/`([^`]+)`/g,'<code>$1</code>');
+  let h=esc(t).replace(/```(\w*)\n([\s\S]*?)```/g,(_,l,c)=>`<pre><code>${c.trim()}</code></pre>`).replace(/`([^`]+)`/g,'<code>$1</code>');
   h=h.replace(/((?:\|.*\|\n?)+)/g,b=>{const ls=b.trim().split("\n").map(l=>l.trim()).filter(Boolean);if(ls.length<2||!ls[1].includes("---"))return b;const pr=r=>r.replace(/^\||\|$/g,"").split("|").map(c=>c.trim());return"<table><thead><tr>"+pr(ls[0]).map(x=>`<th>${x}</th>`).join("")+"</tr></thead><tbody>"+ls.slice(2).map(r=>"<tr>"+pr(r).map(c=>`<td>${c}</td>`).join("")+"</tr>").join("")+"</tbody></table>"});
-  return`<p>${h.replace(/^### (.*)$/gm,'<h3>$1</h3>').replace(/^## (.*)$/gm,'<h2>$1</h2>').replace(/^# (.*)$/gm,'<h1>$1</h1>').replace(/\*\*(.*?)\*\*/g,'<b>$1</b>').replace(/^\s*[-*]\s+(.*)$/gm,'<li>$1</li>').replace(/(<li>.*<\/li>\n?)+/g,'<ul>$&</ul>').replace(/\n{2,}/g,'</p><p>').replace(/\n/g,'<br>')}</p>`;
-}
-
-document.getElementById("fi").addEventListener("change",e=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=()=>{const im=f.type.startsWith("image/");att={name:f.name,b64:r.result.split(",")[1],im,url:im?r.result:null};document.getElementById("pn").textContent=f.name;const pi=document.getElementById("pi");if(im){pi.src=r.result;pi.style.display="block"}else pi.style.display="none";document.getElementById("pb").classList.add("show");uSb()};r.readAsDataURL(f)});
-function cFl(){att=null;document.getElementById("fi").value="";document.getElementById("pb").classList.remove("show");uSb()}
-
-function addU(t,f,idx){
-  const w=document.getElementById("ws");if(w)w.remove();
-  const d=document.createElement("div");d.className="msg user";d.dataset.idx=idx;d.dataset.raw=t;
-  const mh=f?(f.im?`<img src="${f.url}">`:`<div style="font-size:11px;margin-bottom:4px;opacity:.8">${esc(f.name)}</div>`):"";
-  d.innerHTML=`<div class="bb">${mh}<div class="utx">${esc(t)}</div></div><div class="ma"><button class="ab" onclick="openEdit(this)">Edit</button></div>`;
-  document.getElementById("ci").appendChild(d);sb();return d;
-}
-function addA(idx){
-  const d=document.createElement("div");d.className="msg ai";d.dataset.idx=idx;
-  d.innerHTML=`<div class="bb"><span style="color:var(--mu)">Thinking...</span></div>`;
-  document.getElementById("ci").appendChild(d);sb();return d;
-}
-
-function openEdit(btn){
-  const msgEl=btn.closest(".msg");
-  editTarget=msgEl;
-  document.getElementById("eTx").value=msgEl.dataset.raw||"";
-  document.getElementById("eMd").classList.add("show");
-}
-async function submitEdit(){
-  const newTxt=document.getElementById("eTx").value.trim();
-  if(!newTxt||!editTarget)return;
-  const idx=parseInt(editTarget.dataset.idx||"0",10);
-  editTarget.dataset.raw=newTxt;
-  editTarget.querySelector(".utx").textContent=newTxt;
-  let sib=editTarget.nextElementSibling;
-  while(sib){const nxt=sib.nextElementSibling;sib.remove();sib=nxt}
-  msgIdx=idx+1;
-  cMd();
-  await runStream(newTxt,null,idx);
-}
-
-function exportDoc(htmlContent,title,ext){
-  const docHtml=`<html><head><meta charset="utf-8"><title>${title}</title><style>body{font-family:Arial,sans-serif;line-height:1.6;padding:30px;color:#111}table{border-collapse:collapse;width:100%;margin:12px 0}th,td{border:1px solid #999;padding:8px;text-align:left}th{background:#eee}</style></head><body>${htmlContent}<hr><p style="font-size:11px;color:#666">Generated by Bris AI • © 2026 Bris AI</p></body></html>`;
-  if(ext==="pdf"){
-    const w=window.open("","_blank");
-    if(w){w.document.write(docHtml);w.document.close();w.focus();setTimeout(()=>w.print(),350)}
-  }else{
-    const a=document.createElement("a");
-    a.href=URL.createObjectURL(new Blob(["\uFEFF"+docHtml],{type:"application/msword"}));
-    a.download=`Bris_AI_${title}.doc`;a.click();
-  }
-}
-
-function enh(d,raw,promptText,userIdx){
-  const bb=d.querySelector(".bb");
-  bb.querySelectorAll("table").forEach((tb,i)=>{if(tb.parentElement.classList.contains("tsc"))return;const bx=document.createElement("div");bx.className="tbx";const sc=document.createElement("div");sc.className="tsc";tb.parentNode.insertBefore(bx,tb);sc.appendChild(tb);bx.appendChild(sc);const br=document.createElement("div");br.className="tbar";br.innerHTML=`<span style="font-size:11px;color:var(--mu)">Excel Table</span>`;const bt=document.createElement("button");bt.className="dl";bt.textContent="Export .csv";bt.onclick=()=>{const rows=Array.from(tb.querySelectorAll("tr")).map(tr=>Array.from(tr.querySelectorAll("th,td")).map(td=>`"${td.innerText.replace(/"/g,'""')}"`).join(",")).join("\n");const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["\uFEFF"+rows],{type:"text/csv"}));a.download=`bris_${i+1}.csv`;a.click()};br.appendChild(bt);bx.appendChild(br)});
-  const ac=document.createElement("div");ac.className="ma";
-  const sp=document.createElement("button");sp.className="ab";sp.textContent="Listen";
-  sp.onclick=()=>{if(speechSynthesis.speaking){speechSynthesis.cancel();sp.textContent="Listen";return}sp.textContent="Stop";speakOut(raw,()=>sp.textContent="Listen")};
-  const cp=document.createElement("button");cp.className="ab";cp.textContent="Copy";
-  cp.onclick=()=>{navigator.clipboard.writeText(raw);cp.textContent="Copied";setTimeout(()=>cp.textContent="Copy",1500)};
-  const pdfBtn=document.createElement("button");pdfBtn.className="ab";pdfBtn.textContent="PDF";
-  pdfBtn.onclick=()=>exportDoc(bb.innerHTML,"Report","pdf");
-  const docBtn=document.createElement("button");docBtn.className="ab";docBtn.textContent="Word";
-  docBtn.onclick=()=>exportDoc(bb.innerHTML,"Document","doc");
-  const rty=document.createElement("button");rty.className="ab";rty.textContent="Retry";
-  rty.onclick=async()=>{d.remove();msgIdx=userIdx+1;await runStream(promptText,null,userIdx)};
-  ac.append(sp,cp,pdfBtn,docBtn,rty);d.appendChild(ac);
-}
-
-function sb(){const w=document.getElementById("cw");w.scrollTop=w.scrollHeight}
-
-async function runStream(q,cf,truncateAt=-1){
-  busy=true;document.getElementById("sab").disabled=true;
-  const uIdx=truncateAt>=0?truncateAt:msgIdx-1;
-  const ad=addA(msgIdx++),ab=ad.querySelector(".bb");let raw="";
-  try{
-    const res=await fetch("/ask",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid,q,tier,lang,truncate_at:truncateAt,file_b64:cf?cf.b64:"",filename:cf?cf.name:""})});
-    const rd=res.body.getReader(),dc=new TextDecoder();
-    while(true){const{value,done}=await rd.read();if(done)break;for(const l of dc.decode(value,{stream:true}).split("\n")){if(!l.startsWith("data:"))continue;const p=l.slice(5).trim();if(p==="[DONE]")continue;try{const j=JSON.parse(p);if(j.t){raw+=j.t;ab.innerHTML=md(raw);sb()}}catch(e){}}}
-    enh(ad,raw,q,uIdx);
-  }catch(e){ab.innerHTML=`<span style="color:#f87171">Connection error. Try again.</span>`}
-  finally{busy=false;document.getElementById("sab").disabled=false;uSb();sb()}
-}
-
-async function send(){
-  if(busy)return;const inp=document.getElementById("inp"),q=inp.value.trim();if(!q&&!att)return;
-  const cf=att;addU(q||"Analyze file",cf,msgIdx++);inp.value="";inp.style.height="auto";cFl();
-  await runStream(q||"Analyze attachment",cf,-1);
-}
-
-function oVm(){const SR=window.SpeechRecognition||window.webkitSpeechRecognition;if(!SR){alert("Use Chrome, Edge, or Safari for Voice Mode.");return}vOn=true;document.getElementById("vo").classList.add("show");rVl()}
-function cVm(){vOn=false;if(rec){try{rec.stop()}catch(e){}rec=null}speechSynthesis.cancel();document.getElementById("vo").classList.remove("show")}
-function rVl(){
-  if(!vOn)return;speechSynthesis.cancel();const SR=window.SpeechRecognition||window.webkitSpeechRecognition;if(rec){try{rec.stop()}catch(e){}}
-  const orb=document.getElementById("vorb"),st=document.getElementById("vst"),tr=document.getElementById("vtr");orb.className="vorb ls";st.textContent="Go ahead, I'm listening...";tr.textContent="";
-  rec=new SR();rec.lang=(UI[lang]||UI.English).c;rec.interimResults=true;let fin="";
-  rec.onresult=e=>{let it="";for(let i=e.resultIndex;i<e.results.length;i++){if(e.results[i].isFinal)fin+=e.results[i][0].transcript;else it+=e.results[i][0].transcript}tr.textContent=fin||it};
-  rec.onend=async()=>{if(!vOn)return;const sp=(fin||tr.textContent).trim();if(!sp){st.textContent="Tap mic to speak";orb.className="vorb";return}
-    orb.className="vorb";st.textContent="Thinking...";const uIdx=msgIdx;addU(sp,null,msgIdx++);const ad=addA(msgIdx++),ab=ad.querySelector(".bb");let raw="";
-    const res=await fetch("/ask",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid,q:sp,tier,lang,voice_mode:true})});
-    const rd=res.body.getReader(),dc=new TextDecoder();
-    while(true){const{value,done}=await rd.read();if(done)break;for(const l of dc.decode(value,{stream:true}).split("\n")){if(!l.startsWith("data:"))continue;const p=l.slice(5).trim();if(p==="[DONE]")continue;try{const j=JSON.parse(p);if(j.t){raw+=j.t;ab.innerHTML=md(raw)}}catch(e){}}}
-    enh(ad,raw,sp,uIdx);if(vOn){st.textContent="Speaking...";orb.className="vorb sp";tr.textContent=raw;speakOut(raw,()=>{if(vOn)rVl()})}
-  };rec.start();
-}
-
-async function nChat(){await fetch("/clear",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid})});location.reload()}
-function hAv(e){const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=()=>{localStorage.setItem("bris_avatar",r.result);document.getElementById("uAv").innerHTML=`<img src="${r.result}">`};r.readAsDataURL(f)}
-function oProf(){if(document.getElementById("dr").classList.contains("open"))tdr();document.getElementById("pNm").value=localStorage.getItem("bris_name")||"";document.getElementById("pEm").value=localStorage.getItem("bris_email")||"";document.getElementById("pCo").value=localStorage.getItem("bris_country")||"";document.getElementById("pPr").value=localStorage.getItem("bris_project")||"";document.getElementById("pMd").classList.add("show")}
-async function sProf(){const name=document.getElementById("pNm").value.trim(),email=document.getElementById("pEm").value.trim(),country=document.getElementById("pCo").value.trim(),project=document.getElementById("pPr").value.trim();localStorage.setItem("bris_name",name);localStorage.setItem("bris_email",email);localStorage.setItem("bris_country",country);localStorage.setItem("bris_project",project);await fetch("/profile",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid,name,email,country,project,tier,lang})});init();cMd()}
-function oSet(){if(document.getElementById("dr").classList.contains("open"))tdr();document.getElementById("sLg").value=lang;uTi();document.getElementById("sMd").classList.add("show")}
-async function sSet(){const l=document.getElementById("sLg").value;localStorage.setItem("bris_lang",l);aLg(l);await fetch("/profile",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid,lang:l,tier})});uTi();cMd()}
-function oLegal(){if(document.getElementById("dr").classList.contains("open"))tdr();document.getElementById("lMd").classList.add("show")}
-async function oMem(){if(document.getElementById("dr").classList.contains("open"))tdr();const res=await fetch("/memory",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid})});const d=await res.json(),ls=document.getElementById("mLs");ls.innerHTML="";const all=[...d.shared.map(x=>({...x,pool:"shared"})),...d.project.map(x=>({...x,pool:"proj:"+d.project_name}))];if(!all.length)ls.innerHTML=`<div style="color:var(--mu);font-size:13px">No memories saved yet.</div>`;else all.forEach(it=>{const r=document.createElement("div");r.className="mi";r.innerHTML=`<span>${esc(it.fact)}</span><button style="background:none;border:none;color:#f87171;cursor:pointer" onclick="dMem('${it.pool}','${esc(it.fact)}')">Delete</button>`;ls.appendChild(r)});document.getElementById("mMd").classList.add("show")}
-async function dMem(pool,fact){await fetch("/mem-edit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid,pool,fact})});oMem()}
-init();
-</script></body></html>
-"""
+  return`<p>${h.replace(/^### (.*)$/gm,'<h3>$1</h3>').replace(/^## (.*)$/gm,'<h2>$1</h2>').replace(/^# (.*)$/gm,'<h1>$1</h1>').replace(/\*\*(.*?)\*\*/g,'<b>$1</b>').replace(/^\s*[-*]\s+(.*)$/gm,'<li>$1</li>').replace(/(<li>.*<\/li>\n?)+/g,'<ul>$&</ul>').replace(/\n{2,}/g,'</p><p>').replace(/\n/g,'<br>')}</
