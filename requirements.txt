@@ -5,4 +5,7 @@ ddgs
 upstash-redis
 pypdf
 python-docx
-python-multipart
+openpyxl
+python-pptx
+fpdf2
+python-multipart   
