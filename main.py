@@ -208,7 +208,7 @@ def stream_ai(uid, cid, q, tier, fc="", img="", req_lang="", voice=False, trunc=
         msgs.append({"role": "user", "content": (ctx + q) if ctx else q})
 
     mt = 8192 if tier == "pro" else (5120 if tier == "standard" else 3072)
-    cands = [VISION] if img else ([PRIMARY] + [FAST, VISION])
+    cands = [VISION] if img else ([PRIMARY, FAST, VISION])
     if LIVE:
         cands = [m for m in cands if m in LIVE] or list(LIVE)[:3]
 
@@ -825,4 +825,8 @@ function enh(d,raw,pt,ui){
   sp.onclick=()=>{if(speechSynthesis.speaking){speechSynthesis.cancel();sp.textContent="Listen";return;}sp.textContent="Stop";speakOut(raw,()=>sp.textContent="Listen");};
   const cp=document.createElement("button");cp.className="ab";cp.textContent="Copy";
   cp.onclick=()=>{navigator.clipboard.writeText(raw);cp.textContent="Copied";setTimeout(()=>cp.textContent="Copy",1500);};
-  const pf=document.createElement("button");pf.className="ab";pf.textContent="PDF";pf.onclick=()=>expDoc(' """
+  const pf=document.createElement("button");pf.className="ab";pf.textContent="PDF";
+  pf.onclick=()=>expDoc(bb.innerHTML,"Report","pdf");
+  const wd=document.createElement("button");wd.className="ab";wd.textContent="Word";
+  wd.onclick=()=>expDoc(bb.innerHTML,"Doc","doc");
+  const rt=document.createElement' """
