@@ -825,4 +825,4 @@ function enh(d,raw,pt,ui){
   sp.onclick=()=>{if(speechSynthesis.speaking){speechSynthesis.cancel();sp.textContent="Listen";return;}sp.textContent="Stop";speakOut(raw,()=>sp.textContent="Listen");};
   const cp=document.createElement("button");cp.className="ab";cp.textContent="Copy";
   cp.onclick=()=>{navigator.clipboard.writeText(raw);cp.textContent="Copied";setTimeout(()=>cp.textContent="Copy",1500);};
-  const pf=document.createElement("button");pf.className="ab";pf.textContent="PDF";pf.onclick=()=>expDoc(
+  const pf=document.createElement("button");pf.className="ab";pf.textContent="PDF";pf.onclick=()=>expDoc(' """
