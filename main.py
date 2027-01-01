@@ -28,10 +28,10 @@ def fast_model():
 def search(q, n=4):
     try:
         r = DDGS().text(q, max_results=n, timeout=6)
-        return "\n".join(
-            f"{i}. {x.get('title','')} - {x.get('body','')[:220]}"
-            for i, x in enumerate(r or [], 1)
-        )
+        lines = []
+        for i, x in enumerate(r or [], 1):
+            lines.append(f"{i}. {x.get('title','')} - {x.get('body','')[:220]}")
+        return "\n".join(lines)
     except Exception:
         return ""
 
@@ -40,15 +40,12 @@ def read_file(fn, raw):
     try:
         if n.endswith(".pdf"):
             from pypdf import PdfReader
-            return "\n".join(
-                f"P{i+1}: {p.extract_text() or ''}"
-                for i, p in enumerate(PdfReader(BytesIO(raw)).pages[:20])
-            )[:12000]
+            pages = PdfReader(BytesIO(raw)).pages[:20]
+            return "\n".join(f"P{i+1}: {p.extract_text() or ''}" for i, p in enumerate(pages))[:12000]
         if n.endswith(".docx"):
             from docx import Document
-            return "\n".join(
-                p.text for p in Document(BytesIO(raw)).paragraphs[:120] if p.text.strip()
-            )[:10000]
+            paras = Document(BytesIO(raw)).paragraphs[:120]
+            return "\n".join(p.text for p in paras if p.text.strip())[:10000]
         if n.endswith((".txt", ".csv", ".md", ".json")):
             return raw.decode("utf-8", errors="ignore")[:10000]
         return f"[File: {fn}]"
@@ -57,10 +54,13 @@ def read_file(fn, raw):
 
 def get_u(uid):
     d = db.get(f"user:{uid}")
-    u = json.loads(d) if d else {
-        "name": "", "email": "", "country": "", "lang": "English",
-        "project": "General", "tier": "free", "active_chat": ""
-    }
+    if d:
+        u = json.loads(d)
+    else:
+        u = {
+            "name": "", "email": "", "country": "", "lang": "English",
+            "project": "General", "tier": "free", "active_chat": ""
+        }
     u["uid"] = uid
     return u
 
@@ -78,7 +78,9 @@ def get_th(uid, cid):
     if not cid:
         return {"id": "", "title": "New Chat", "project": "General", "messages": []}
     d = db.get(f"thread:{uid}:{cid}")
-    return json.loads(d) if d else {"id": cid, "title": "New Chat", "project": "General", "messages": []}
+    if d:
+        return json.loads(d)
+    return {"id": cid, "title": "New Chat", "project": "General", "messages": []}
 
 def save_th(uid, th):
     cid = th["id"]
@@ -104,7 +106,9 @@ def post_process(uid, cid, q, reply):
         th = get_th(uid, cid)
         if th.get("title") in ("", "New Chat") and len(th.get("messages", [])) >= 2:
             tr = client.chat.completions.create(
-                model=fast_model(), max_tokens=18, temperature=0.3,
+                model=fast_model(),
+                max_tokens=18,
+                temperature=0.3,
                 messages=[
                     {"role": "system", "content": "Give a 2-5 word topic title for this chat. Output ONLY the title without quotes."},
                     {"role": "user", "content": f"U: {q[:200]}\nA: {reply[:200]}"}
@@ -118,17 +122,17 @@ def post_process(uid, cid, q, reply):
         pass
 
     try:
+        sys_msg = (
+            f'Date: {TODAY}. Extract 0-2 durable facts about the user/business as JSON '
+            '[{"fact":"...","cat":"role|preference|project|location|other"}]. '
+            'Never store IDs/passwords/politics/religion. Return [] if none.'
+        )
         r = client.chat.completions.create(
-            model=fast_model(), max_tokens=200, temperature=0,
+            model=fast_model(),
+            max_tokens=200,
+            temperature=0,
             messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        f'Date: {TODAY}. Extract 0-2 durable facts about the user/business as JSON '
-                        '[{"fact":"...","cat":"role|preference|project|location|other"}]. '
-                        'Never store IDs/passwords/politics/religion. Return [] if none.'
-                    )
-                },
+                {"role": "system", "content": sys_msg},
                 {"role": "user", "content": f"U: {q[:400]}\nA: {reply[:400]}"}
             ]
         )
@@ -141,23 +145,24 @@ def post_process(uid, cid, q, reply):
             cur = get_mem(uid, pool)
             for f in facts:
                 ft = str(f.get("fact", "")).strip()
-                if ft and f.get("cat") not in {"government_id", "passport", "ssn", "politics", "religion"}:
+                cat = f.get("cat", "other")
+                if ft and cat not in {"government_id", "passport", "ssn", "politics", "religion"}:
                     if not any(ft.lower() in e["fact"].lower() for e in cur):
-                        cur.append({"fact": ft, "cat": f.get("cat", "other"), "ts": TODAY})
+                        cur.append({"fact": ft, "cat": cat, "ts": TODAY})
             save_mem(uid, pool, cur)
     except Exception:
         pass
 
 def sys_prompt(u, req_lang="", voice=False):
-    uid, proj = u["uid"], u.get("project") or "General"
+    uid = u["uid"]
+    proj = u.get("project") or "General"
     mem = (get_mem(uid, f"proj:{proj}") if proj != "General" else []) + get_mem(uid, "shared")
     mtxt = "\n".join(f"- {e['fact']}" for e in mem[:12])
     lang = req_lang or u.get("lang") or "English"
-    vr = (
-        "VOICE MODE: Reply in 2-4 natural spoken sentences with NO markdown or tables."
-        if voice else
-        "Use clean Markdown. Never tell users to copy-paste into Word/Notepad and never output fake data: links; the UI provides PDF, Word, and CSV export buttons."
-    )
+    if voice:
+        vr = "VOICE MODE: Reply in 2-4 natural spoken sentences with NO markdown or tables."
+    else:
+        vr = "Use clean Markdown. Never tell users to copy-paste into Word/Notepad and never output fake data: links; the UI provides PDF, Word, and CSV export buttons."
     return (
         f"Date: {TODAY}. You are Bris AI, a crisp, high-precision assistant.\n"
         f"User: {u.get('name') or 'User'} | Country: {u.get('country') or 'Unknown'} | "
@@ -180,7 +185,8 @@ def stream_ai(uid, cid, q, tier, fc="", img="", req_lang="", voice=False, trunc=
     save_u(uid, u)
 
     th = get_th(uid, cid)
-    th["id"], th["project"] = cid, u.get("project") or "General"
+    th["id"] = cid
+    th["project"] = u.get("project") or "General"
     if isinstance(trunc, int) and trunc >= 0:
         th["messages"] = th["messages"][:trunc]
     th["messages"].append({"role": "user", "content": f"[Attachment] {q}".strip() if (img or fc) else q})
@@ -188,14 +194,16 @@ def stream_ai(uid, cid, q, tier, fc="", img="", req_lang="", voice=False, trunc=
 
     ctx = f"Document:\n{fc[:7000]}\n\n" if fc else ""
     cq = q.lower().strip().rstrip("?.!")
-    if not img and not fc and len(cq.split()) > 4 and cq not in {"what do you see", "do it", "cool", "ok", "okay", "continue"}:
+    skip_words = {"what do you see", "do it", "cool", "ok", "okay", "continue"}
+    if not img and not fc and len(cq.split()) > 4 and cq not in skip_words:
         sr = search(q)
         if sr:
             ctx += f"Web:\n{sr}\n\n"
 
-    msgs = [{"role": "system", "content": sys_prompt(u, req_lang, voice)}] + [
-        {"role": m["role"], "content": m["content"]} for m in th["messages"][-13:-1]
-    ]
+    msgs = [{"role": "system", "content": sys_prompt(u, req_lang, voice)}]
+    for m in th["messages"][-13:-1]:
+        msgs.append({"role": m["role"], "content": m["content"]})
+
     if img:
         msgs.append({
             "role": "user",
@@ -208,14 +216,16 @@ def stream_ai(uid, cid, q, tier, fc="", img="", req_lang="", voice=False, trunc=
         msgs.append({"role": "user", "content": (ctx + q) if ctx else q})
 
     mt = 8192 if tier == "pro" else (5120 if tier == "standard" else 3072)
-    cands = [VISION] if img else ([PRIMARY, FAST, VISION])
+    cands = [VISION] if img else [PRIMARY, FAST, VISION]
     if LIVE:
         cands = [m for m in cands if m in LIVE] or list(LIVE)[:3]
 
     full, err = "", "No models available"
     for m in cands:
         try:
-            st = client.chat.completions.create(model=m, max_tokens=mt, temperature=0.5, messages=msgs, stream=True)
+            st = client.chat.completions.create(
+                model=m, max_tokens=mt, temperature=0.5, messages=msgs, stream=True
+            )
             for ch in st:
                 d = ch.choices[0].delta.content if ch.choices else None
                 if d:
@@ -313,14 +323,12 @@ async def ask(r: Request, bg: BackgroundTasks):
                 fc = read_file(fn, raw)
         except Exception:
             fc = "[Decode error]"
-    return StreamingResponse(
-        stream_ai(
-            b.get("uid", "default"), b.get("cid", ""), b.get("q", ""),
-            b.get("tier", "free"), fc, img, b.get("lang", ""),
-            bool(b.get("voice_mode", False)), b.get("trunc", -1), bg
-        ),
-        media_type="text/event-stream"
+    gen = stream_ai(
+        b.get("uid", "default"), b.get("cid", ""), b.get("q", ""),
+        b.get("tier", "free"), fc, img, b.get("lang", ""),
+        bool(b.get("voice_mode", False)), b.get("trunc", -1), bg
     )
+    return StreamingResponse(gen, media_type="text/event-stream")
 
 @app.post("/profile")
 async def prof(r: Request):
@@ -585,11 +593,11 @@ let proj=localStorage.getItem("bris_project")||"General";
 let att=null,busy=false,vOn=false,rec=null,mIdx=0,edEl=null;
 
 async function init(){
-  document.getElementById("pCo").innerHTML=`<option value="">Select Country...</option>`+CS.map(c=>`<option>${c}</option>`).join("");
+  document.getElementById("pCo").innerHTML='<option value="">Select Country...</option>'+CS.map(c=>'<option>'+c+'</option>').join("");
   const sf=localStorage.getItem("bris_font");
   if(sf){aFn(sf);document.getElementById("sFn").value=sf;}
   const sa=localStorage.getItem("bris_avatar");
-  if(sa)document.getElementById("uAv").innerHTML=`<img src="${sa}">`;
+  if(sa)document.getElementById("uAv").innerHTML='<img src="'+sa+'">';
   aLg(lang);
   uTi();
   uSb();
@@ -619,13 +627,13 @@ async function init(){
 function showW(){
   mIdx=0;
   const t=UI[lang]||UI.English;
-  document.getElementById("ci").innerHTML=`<div class="wl" id="ws"><h1 id="uWt">${t.w}</h1><p id="uWs">${t.s}</p>
-    <div class="ch">
-      <div class="cp" onclick="uPr('Build an Excel-ready CRM table with formulas')"><b>Excel CRM Template</b><div style="font-size:11px;color:var(--mu)">Contacts & formulas</div></div>
-      <div class="cp" onclick="uPr('Analyze the Electric Vehicle market opportunity')"><b>EV Market Analysis</b><div style="font-size:11px;color:var(--mu)">TCO & fleet strategy</div></div>
-      <div class="cp" onclick="uPr('Create a monthly cashflow tracker table')"><b>Financial Tracker</b><div style="font-size:11px;color:var(--mu)">Exportable sheet</div></div>
-      <div class="cp" onclick="uPr('Draft a B2B partnership proposal email')"><b>B2B Outreach Draft</b><div style="font-size:11px;color:var(--mu)">Executive pitch</div></div>
-    </div></div>`;
+  document.getElementById("ci").innerHTML='<div class="wl" id="ws"><h1 id="uWt">'+t.w+'</h1><p id="uWs">'+t.s+'</p>'+
+    '<div class="ch">'+
+      '<div class="cp" onclick="uPr(\'Build an Excel-ready CRM table with formulas\')"><b>Excel CRM Template</b><div style="font-size:11px;color:var(--mu)">Contacts & formulas</div></div>'+
+      '<div class="cp" onclick="uPr(\'Analyze the Electric Vehicle market opportunity\')"><b>EV Market Analysis</b><div style="font-size:11px;color:var(--mu)">TCO & fleet strategy</div></div>'+
+      '<div class="cp" onclick="uPr(\'Create a monthly cashflow tracker table\')"><b>Financial Tracker</b><div style="font-size:11px;color:var(--mu)">Exportable sheet</div></div>'+
+      '<div class="cp" onclick="uPr(\'Draft a B2B partnership proposal email\')"><b>B2B Outreach Draft</b><div style="font-size:11px;color:var(--mu)">Executive pitch</div></div>'+
+    '</div></div>';
 }
 
 function rMsgs(ms){
@@ -642,11 +650,12 @@ function rMsgs(ms){
 function rChats(cs){
   const bx=document.getElementById("cLs");
   bx.innerHTML="";
-  if(!cs.length){bx.innerHTML=`<div style="font-size:12px;color:var(--mu);padding:8px">No saved chats yet.</div>`;return;}
+  if(!cs.length){bx.innerHTML='<div style="font-size:12px;color:var(--mu);padding:8px">No saved chats yet.</div>';return;}
   cs.forEach(c=>{
     const r=document.createElement("div");
     r.className="ci-row"+(c.id===cid?" act":"");
-    r.innerHTML=`<span class="ct" onclick="swTh('${c.id}')">${esc(c.title||"New Chat")}</span><div class="ca"><button onclick="rnTh('${c.id}','${esc(c.title||"New Chat")}')">✎</button><button onclick="dlTh('${c.id}')">✕</button></div>`;
+    const safeTitle=esc(c.title||"New Chat");
+    r.innerHTML='<span class="ct" onclick="swTh(\''+c.id+'\')">'+safeTitle+'</span><div class="ca"><button onclick="rnTh(\''+c.id+'\',\''+safeTitle+'\')">✎</button><button onclick="dlTh(\''+c.id+'\')">✕</button></div>';
     bx.appendChild(r);
   });
 }
@@ -684,7 +693,7 @@ async function dlTh(id){
 }
 
 function edProj(){
-  document.getElementById("pBox").innerHTML=`<input class="pinp" id="ipInp" value="${esc(proj)}" onkeydown="if(event.key==='Enter')svProj()" onblur="svProj()">`;
+  document.getElementById("pBox").innerHTML='<input class="pinp" id="ipInp" value="'+esc(proj)+'" onkeydown="if(event.key===\'Enter\')svProj()" onblur="svProj()">';
   const i=document.getElementById("ipInp");
   i.focus();i.select();
 }
@@ -694,7 +703,7 @@ async function svProj(){
   if(!i)return;
   proj=i.value.trim()||"General";
   localStorage.setItem("bris_project",proj);
-  document.getElementById("pBox").innerHTML=`<div class="pbx" onclick="edProj()"><span id="pBd">${esc(proj)}</span><span style="color:var(--mu);font-size:11px">Edit</span></div>`;
+  document.getElementById("pBox").innerHTML='<div class="pbx" onclick="edProj()"><span id="pBd">'+esc(proj)+'</span><span style="color:var(--mu);font-size:11px">Edit</span></div>';
   await fetch("/profile",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({uid,project:proj})});
 }
 
@@ -745,14 +754,14 @@ function speakOut(tx,cb){
 }
 
 function md(t){
-  let h=esc(t).replace(/```(\w*)\n([\s\S]*?)```/g,(_,l,c)=>`<pre><code>${c.trim()}</code></pre>`).replace(/`([^`]+)`/g,'<code>$1</code>');
+  let h=esc(t).replace(/```(\w*)\n([\s\S]*?)```/g,(_,l,c)=>'<pre><code>'+c.trim()+'</code></pre>').replace(/`([^`]+)`/g,'<code>\$1</code>');
   h=h.replace(/((?:\|.*\|\n?)+)/g,b=>{
     const ls=b.trim().split("\n").map(l=>l.trim()).filter(Boolean);
     if(ls.length<2||!ls[1].includes("---"))return b;
-    const pr=r=>r.replace(/^\||\|$/g,"").split("|").map(c=>c.trim());
-    return"<table><thead><tr>"+pr(ls[0]).map(x=>`<th>${x}</th>`).join("")+"</tr></thead><tbody>"+ls.slice(2).map(r=>"<tr>"+pr(r).map(c=>`<td>${c}</td>`).join("")+"</tr>").join("")+"</tbody></table>";
+    const pr=r=>r.replace(/^\||\|\$/g,"").split("|").map(c=>c.trim());
+    return"<table><thead><tr>"+pr(ls[0]).map(x=>'<th>'+x+'</th>').join("")+"</tr></thead><tbody>"+ls.slice(2).map(r=>"<tr>"+pr(r).map(c=>'<td>'+c+'</td>').join("")+"</tr>").join("")+"</tbody></table>";
   });
-  return`<p>${h.replace(/^### (.*)$/gm,'<h3>$1</h3>').replace(/^## (.*)$/gm,'<h2>$1</h2>').replace(/^# (.*)$/gm,'<h1>$1</h1>').replace(/\*\*(.*?)\*\*/g,'<b>$1</b>').replace(/^\s*[-*]\s+(.*)$/gm,'<li>$1</li>').replace(/(<li>.*<\/li>\n?)+/g,'<ul>$&</ul>').replace(/\n{2,}/g,'</p><p>').replace(/\n/g,'<br>')}</p>`;
+  return'<p>'+h.replace(/^### (.*)\$/gm,'<h3>\(1</h3>').replace(/^## (.*)\)/gm,'<h2>\(1</h2>').replace(/^# (.*)\)/gm,'<h1>\$1</h1>').replace(/\*\*(.*?)\*\*/g,'<b>\(1</b>').replace(/^\s*[-*]\s+(.*)\)/gm,'<li>\(1</li>').replace(/(<li>.*<\/li>\n?)+/g,'<ul>\)&</ul>').replace(/\n{2,}/g,'</p><p>').replace(/\n/g,'<br>')+'</p>';
 }
 
 document.getElementById("fi").addEventListener("change",e=>{
@@ -774,13 +783,13 @@ function cFl(){att=null;document.getElementById("fi").value="";document.getEleme
 function addU(t,f,idx){
   const w=document.getElementById("ws");if(w)w.remove();
   const d=document.createElement("div");d.className="msg user";d.dataset.idx=idx;d.dataset.raw=t;
-  const mh=f?(f.im?`<img src="${f.url}">`:`<div style="font-size:11px;margin-bottom:4px;opacity:.8">${esc(f.name)}</div>`):"";
-  d.innerHTML=`<div class="bb">${mh}<div class="utx">${esc(t)}</div></div><div class="ma"><button class="ab" onclick="opEd(this)">Edit</button></div>`;
+  const mh=f?(f.im?'<img src="'+f.url+'">':'<div style="font-size:11px;margin-bottom:4px;opacity:.8">'+esc(f.name)+'</div>'):"";
+  d.innerHTML='<div class="bb">'+mh+'<div class="utx">'+esc(t)+'</div></div><div class="ma"><button class="ab" onclick="opEd(this)">Edit</button></div>';
   document.getElementById("ci").appendChild(d);sb();return d;
 }
 function addA(idx){
   const d=document.createElement("div");d.className="msg ai";d.dataset.idx=idx;
-  d.innerHTML=`<div class="bb"><span style="color:var(--mu)">Thinking...</span></div>`;
+  d.innerHTML='<div class="bb"><span style="color:var(--mu)">Thinking...</span></div>';
   document.getElementById("ci").appendChild(d);sb();return d;
 }
 
@@ -794,14 +803,14 @@ async function subEd(){
 }
 
 function expDoc(html,title,ext){
-  const dh=`<html><head><meta charset="utf-8"><style>body{font-family:Arial,sans-serif;line-height:1.6;padding:28px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #999;padding:7px}</style></head><body>${html}<hr><small>© 2026 Bris AI</small></body></html>`;
+  const dh='<html><head><meta charset="utf-8"><style>body{font-family:Arial,sans-serif;line-height:1.6;padding:28px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #999;padding:7px}</style></head><body>'+html+'<hr><small>© 2026 Bris AI</small></body></html>';
   if(ext==="pdf"){
     const w=window.open("","_blank");
     if(w){w.document.write(dh);w.document.close();setTimeout(()=>w.print(),300);}
   }else{
     const a=document.createElement("a");
     a.href=URL.createObjectURL(new Blob(["\uFEFF"+dh],{type:"application/msword"}));
-    a.download=`Bris_${title}.doc`;a.click();
+    a.download="Bris_"+title+".doc";a.click();
   }
 }
 
@@ -812,11 +821,11 @@ function enh(d,raw,pt,ui){
     const bx=document.createElement("div");bx.className="tbx";
     const sc=document.createElement("div");sc.className="tsc";
     tb.parentNode.insertBefore(bx,tb);sc.appendChild(tb);bx.appendChild(sc);
-    const br=document.createElement("div");br.className="tbar";br.innerHTML=`<span style="font-size:11px;color:var(--mu)">Excel Table</span>`;
+    const br=document.createElement("div");br.className="tbar";br.innerHTML='<span style="font-size:11px;color:var(--mu)">Excel Table</span>';
     const bt=document.createElement("button");bt.className="dl";bt.textContent="Export .csv";
     bt.onclick=()=>{
-      const rows=Array.from(tb.querySelectorAll("tr")).map(tr=>Array.from(tr.querySelectorAll("th,td")).map(td=>`"${td.innerText.replace(/"/g,'""')}"`).join(",")).join("\n");
-      const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["\uFEFF"+rows],{type:"text/csv"}));a.download=`bris_${i+1}.csv`;a.click();
+      const rows=Array.from(tb.querySelectorAll("tr")).map(tr=>Array.from(tr.querySelectorAll("th,td")).map(td=>'"'+td.innerText.replace(/"/g,'""')+'"').join(",")).join("\n");
+      const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["\uFEFF"+rows],{type:"text/csv"}));a.download="bris_"+(i+1)+".csv";a.click();
     };
     br.appendChild(bt);bx.appendChild(br);
   });
@@ -824,9 +833,4 @@ function enh(d,raw,pt,ui){
   const sp=document.createElement("button");sp.className="ab";sp.textContent="Listen";
   sp.onclick=()=>{if(speechSynthesis.speaking){speechSynthesis.cancel();sp.textContent="Listen";return;}sp.textContent="Stop";speakOut(raw,()=>sp.textContent="Listen");};
   const cp=document.createElement("button");cp.className="ab";cp.textContent="Copy";
-  cp.onclick=()=>{navigator.clipboard.writeText(raw);cp.textContent="Copied";setTimeout(()=>cp.textContent="Copy",1500);};
-  const pf=document.createElement("button");pf.className="ab";pf.textContent="PDF";
-  pf.onclick=()=>expDoc(bb.innerHTML,"Report","pdf");
-  const wd=document.createElement("button");wd.className="ab";wd.textContent="Word";
-  wd.onclick=()=>expDoc(bb.innerHTML,"Doc","doc");
-  const rt=document.createElement' """
+  cp.onclick=()=>{navigator.clipboard.write """
